@@ -8,7 +8,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local SCRIPT_VERSION = "2026-12-06 r7 · 犯罪模拟器"
+local SCRIPT_VERSION = "2026-12-12 r8 · 犯罪模拟器"
 
 local State = {
     ESPEnabled = false, ESPPlayers = true, ESPBox = true, ESPName = true, ESPDistance = true, ESPHealth = false,
@@ -26,6 +26,7 @@ local State = {
     AimEnabled = false, PlayerAimEnabled = true, NPCAimEnabled = true,
     NPCESPEnabled = true, NPCESPLimit = 60, NPCESPMaxDist = 200, NPCNameFilter = "",
     NPCAimFOV = 200, NPCAimMaxDist = 200, NpcAimMobileActive = false,
+    MobileAimPosX = -1, MobileAimPosY = -1,
     MeleeAuraEnabled = false, MeleeAuraRange = 8, MeleeAuraIntervalMs = 800,
     MeleeAuraShowRange = false, MeleeAuraShowTarget = true,
     MeleeAuraTargetNPC = true, MeleeAuraTargetPlayer = false,
@@ -483,11 +484,137 @@ local function MakeMobileAimButton(label, yPos, stateKey)
     btn.Visible = false
     btn.Parent = ScreenGui
     Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
-    btn.MouseButton1Click:Connect(function()
-        State[stateKey] = not State[stateKey]
+
+    local LONG_PRESS_SECONDS = 0.3
+    local DRAG_TOLERANCE = 14
+    local pressToken = 0
+    local pressInfo = nil
+    local dragArmed = false
+    local dragging = false
+
+    local function ViewportSize()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize
+        if not vp or vp.X <= 0 or vp.Y <= 0 then vp = Vector2.new(1280, 720) end
+        return vp
+    end
+
+    local function ClampPosition(x, y)
+        local vp = ViewportSize()
+        local size = btn.AbsoluteSize
+        local w = (size and size.X and size.X > 0) and size.X or 120
+        local h = (size and size.Y and size.Y > 0) and size.Y or 44
+        x = math.clamp(x, 0, math.max(vp.X - w, 0))
+        y = math.clamp(y, 0, math.max(vp.Y - h, 0))
+        return x, y
+    end
+
+    local function RefreshLabel()
         btn.Text = label .. (State[stateKey] and ": 开" or ": 关")
-        btn.BackgroundColor3 = State[stateKey] and Color3.fromRGB(180, 60, 60) or Color3.fromRGB(45, 45, 55)
+    end
+
+    local function ApplySavedPosition()
+        local x = tonumber(State.MobileAimPosX)
+        local y = tonumber(State.MobileAimPosY)
+        if not x or not y or x < 0 or y < 0 then return end
+        x, y = ClampPosition(x, y)
+        State.MobileAimPosX = x
+        State.MobileAimPosY = y
+        btn.Position = UDim2.new(0, x, 0, y)
+    end
+
+    local function SetDragVisual(active)
+        btn.BackgroundTransparency = active and 0.35 or 0.1
+        if active then
+            btn.Text = label .. ": 拖动中…"
+        else
+            RefreshLabel()
+        end
+    end
+
+    UIControls["MobileAimPosX"] = function(v)
+        local n = tonumber(v)
+        if not n then return end
+        State.MobileAimPosX = n
+        if tonumber(State.MobileAimPosY) then ApplySavedPosition() end
+    end
+    UIControls["MobileAimPosY"] = function(v)
+        local n = tonumber(v)
+        if not n then return end
+        State.MobileAimPosY = n
+        if tonumber(State.MobileAimPosX) then ApplySavedPosition() end
+    end
+
+    local function BeginPress(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        pressToken = pressToken + 1
+        local token = pressToken
+        pressInfo = {
+            clock = os.clock(),
+            pos = Vector2.new(input.Position.X, input.Position.Y),
+            abs = btn.AbsolutePosition,
+        }
+        dragArmed = false
+        dragging = false
+        task.delay(LONG_PRESS_SECONDS, function()
+            if pressToken ~= token or not pressInfo then return end
+            if os.clock() - pressInfo.clock < LONG_PRESS_SECONDS * 0.7 then return end
+            dragArmed = true
+            if not dragging then
+                btn.Text = label .. ": 可拖动"
+                btn.BackgroundTransparency = 0.35
+            end
+        end)
+    end
+
+    local function MovePress(input)
+        if not pressInfo then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local dx = input.Position.X - pressInfo.pos.X
+        local dy = input.Position.Y - pressInfo.pos.Y
+        if not dragging then
+            if not dragArmed and math.abs(dx) <= DRAG_TOLERANCE and math.abs(dy) <= DRAG_TOLERANCE then return end
+            dragging = true
+            SetDragVisual(true)
+        end
+        local x, y = ClampPosition(pressInfo.abs.X + dx, pressInfo.abs.Y + dy)
+        btn.Position = UDim2.new(0, x, 0, y)
+    end
+
+    local function EndPress(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local wasDragging = dragging
+        local wasArmed = dragArmed
+        pressToken = pressToken + 1
+        pressInfo = nil
+        dragging = false
+        dragArmed = false
+        SetDragVisual(false)
+        if wasDragging then
+            State.MobileAimPosX = btn.Position.X.Offset
+            State.MobileAimPosY = btn.Position.Y.Offset
+        elseif not wasArmed then
+            State[stateKey] = not State[stateKey]
+            RefreshLabel()
+            btn.BackgroundColor3 = State[stateKey] and Color3.fromRGB(180, 60, 60) or Color3.fromRGB(45, 45, 55)
+        end
+    end
+
+    btn.InputBegan:Connect(BeginPress)
+    btn.InputChanged:Connect(MovePress)
+    btn.InputEnded:Connect(EndPress)
+
+    pcall(function()
+        Track(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+            if IsClosing then return end
+            ApplySavedPosition()
+        end))
     end)
+
+    ApplySavedPosition()
     return btn
 end
 
