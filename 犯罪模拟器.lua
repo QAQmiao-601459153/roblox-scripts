@@ -8,7 +8,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local SCRIPT_VERSION = "2026-12-12 r8 · 犯罪模拟器"
+local SCRIPT_VERSION = "2026-12-12 r10 · 犯罪模拟器"
 
 local State = {
     ESPEnabled = false, ESPPlayers = true, ESPBox = true, ESPName = true, ESPDistance = true, ESPHealth = false,
@@ -30,6 +30,13 @@ local State = {
     MeleeAuraEnabled = false, MeleeAuraRange = 8, MeleeAuraIntervalMs = 800,
     MeleeAuraShowRange = false, MeleeAuraShowTarget = true,
     MeleeAuraTargetNPC = true, MeleeAuraTargetPlayer = false,
+    AutoBlackCard = false,
+    SilentAimEnabled = false, SilentAimPlayers = true, SilentAimNPC = true,
+    SilentAimFOV = 200, SilentAimMaxDist = 250, SilentAimWall = true, SilentAimNoSpread = true,
+    PowerFreeMouse = false, PowerFly = false, PowerFreecam = false,
+    PowerWall = false, PowerFall = false, PowerAutoZip = false,
+    NPCTagNpc = true, NPCTagCop = true, NPCTagGuard = true, NPCTagDog = true,
+    NPCESPSkeleton = false, NPCESPLOS = false, NPCESPSkipDowned = true,
 }
 
 local Colors = {
@@ -400,7 +407,7 @@ local function CleanupAndClose()
     if IsClosing then return end
     IsClosing = true
 
-    for _, key in ipairs({ "ESPEnabled", "NPCESPEnabled", "NPCAimEnabled", "PlayerAimEnabled", "AimEnabled", "LootESPEnabled", "MeleeAuraEnabled", "ShowFOV", "AimStickyLock" }) do
+    for _, key in ipairs({ "ESPEnabled", "NPCESPEnabled", "NPCAimEnabled", "PlayerAimEnabled", "AimEnabled", "LootESPEnabled", "MeleeAuraEnabled", "AutoBlackCard", "ShowFOV", "AimStickyLock", "SilentAimEnabled", "SilentAimNoSpread", "PowerFreeMouse", "PowerFly", "PowerFreecam", "PowerWall", "PowerFall", "PowerAutoZip" }) do
         SetControl(key, false)
     end
 
@@ -408,6 +415,9 @@ local function CleanupAndClose()
     if ClearAllNPCESP then ClearAllNPCESP() end
     if ClearAllLootESP then ClearAllLootESP() end
     if ClearAllMeleeDraw then ClearAllMeleeDraw() end
+    if CRIME_NPC_Cleanup then pcall(CRIME_NPC_Cleanup) end
+    if CRIME_SilentAim and CRIME_SilentAim.Release then pcall(function() CRIME_SilentAim:Release() end) end
+    if CRIME_Power and CRIME_Power.Release then pcall(function() CRIME_Power:Release() end) end
     if FOVCircle then pcall(function() FOVCircle:Remove() end) end
     if LockText then pcall(function() LockText:Remove() end) end
 
@@ -849,6 +859,219 @@ copyBtn = CreateButton(IntroPage, "点击复制QQ交流群群号", function()
 end)
 end
 
+local AutoBlackCard = {
+    thread = nil, running = false, processed = {},
+    amounts = { 10000, 5000, 5000 }, interval = 0.8, warnedRemote = false,
+}
+
+function AutoBlackCard.FullName(obj)
+    local ok, full = pcall(function() return obj:GetFullName() end)
+    return ok and full or tostring(obj.Name)
+end
+
+function AutoBlackCard.Distance(obj)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local part = obj
+    if obj:IsA("Model") then
+        part = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+    end
+    if not hrp or not part then return math.huge end
+    return (part.Position - hrp.Position).Magnitude
+end
+
+function AutoBlackCard.NameOf(card)
+    local name = card:GetAttribute("DisplayName")
+        or card:GetAttribute("Item_DisplayName")
+        or card.Name
+    return tostring(name)
+end
+
+function AutoBlackCard.IsLocked(card)
+    local locked = false
+    pcall(function() locked = card:GetAttribute("Locked") == true end)
+    if locked then return true end
+    local lower = string.lower(AutoBlackCard.NameOf(card))
+    return string.find(lower, "card locked", 1, true) ~= nil
+        or string.find(lower, "[card locked]", 1, true) ~= nil
+end
+
+function AutoBlackCard.HeldCard()
+    local loot = workspace:FindFirstChild("Loot")
+    if loot then
+        for _, obj in ipairs(loot:GetDescendants()) do
+            local ok, kind = pcall(function() return obj:GetAttribute("Kind") end)
+            if ok and kind == "CreditCard" then
+                local held = false
+                pcall(function() held = obj:GetAttribute("HeldBy") == LocalPlayer.UserId end)
+                if held then
+                    local name = string.lower(AutoBlackCard.NameOf(obj))
+                    if string.find(name, "black card", 1, true) then
+                        return obj
+                    end
+                end
+            end
+        end
+    end
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        local name = string.lower(AutoBlackCard.NameOf(tool))
+        if string.find(name, "black card", 1, true) then
+            return tool
+        end
+    end
+    return nil
+end
+
+function AutoBlackCard.FindSwiper()
+    local list = {}
+    local collection = game:GetService("CollectionService")
+    local ok, tagged = pcall(function() return collection:GetTagged("CardSwiper") end)
+    if ok and type(tagged) == "table" then
+        for _, obj in ipairs(tagged) do table.insert(list, obj) end
+    end
+    if #list == 0 then
+        local loot = workspace:FindFirstChild("Loot")
+        if loot then
+            for _, obj in ipairs(loot:GetDescendants()) do
+                local okKind, kind = pcall(function() return obj:GetAttribute("Kind") end)
+                if okKind and kind == "CardSwiper" then table.insert(list, obj) end
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        return AutoBlackCard.Distance(a) < AutoBlackCard.Distance(b)
+    end)
+    return list[1]
+end
+
+function AutoBlackCard.GetRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("CardCharge")
+    if remote and remote:IsA("RemoteFunction") then return remote end
+    return nil
+end
+
+function AutoBlackCard.Run(self, card, swiper, remote)
+    if self.running then return end
+    self.running = true
+    print("[犯罪模拟器] 黑卡自动取款: 开始 " .. AutoBlackCard.FullName(card)
+        .. " | 刷卡机 " .. AutoBlackCard.FullName(swiper))
+    for index, amount in ipairs(self.amounts) do
+        if IsClosing or not State.AutoBlackCard then break end
+        if not card or not card.Parent then break end
+        if AutoBlackCard.IsLocked(card) then
+            print("[犯罪模拟器] 黑卡自动取款: 卡已锁定，停止")
+            break
+        end
+        local current = AutoBlackCard.HeldCard()
+        if current ~= card then
+            print("[犯罪模拟器] 黑卡自动取款: 手持卡已变化，停止")
+            break
+        end
+        local ok, success, message = pcall(function()
+            return remote:InvokeServer(swiper, amount)
+        end)
+        if not ok then
+            print("[犯罪模拟器] 黑卡自动取款: 远程出错 " .. tostring(success))
+            break
+        end
+        print(string.format("[犯罪模拟器] 黑卡自动取款: 第 %d 笔 %d -> %s | %s",
+            index, amount, tostring(success), tostring(message)))
+        if success ~= true then break end
+        task.wait(self.interval)
+    end
+    self.running = false
+    if card then self.processed[card] = true end
+    print("[犯罪模拟器] 黑卡自动取款: 结束，换下一张黑卡")
+end
+
+function AutoBlackCard.Tick(self)
+    if self.running or not State.AutoBlackCard then return end
+    local card = AutoBlackCard.HeldCard()
+    if not card or self.processed[card] then return end
+    if AutoBlackCard.IsLocked(card) then
+        self.processed[card] = true
+        print("[犯罪模拟器] 黑卡自动取款: 跳过已锁定的卡")
+        return
+    end
+    local swiper = AutoBlackCard.FindSwiper()
+    if not swiper then return end
+    if AutoBlackCard.Distance(swiper) > 12 then return end
+    local remote = AutoBlackCard.GetRemote()
+    if not remote then
+        if not self.warnedRemote then
+            self.warnedRemote = true
+            print("[犯罪模拟器] 黑卡自动取款: 没找到 ReplicatedStorage.Remotes.CardCharge")
+        end
+        return
+    end
+    self:Run(card, swiper, remote)
+end
+
+function AutoBlackCard.Start(self)
+    if self.thread then return end
+    self.thread = TrackThread(task.spawn(function()
+        while not IsClosing and State.AutoBlackCard do
+            pcall(function() self:Tick() end)
+            task.wait(0.5)
+        end
+        AutoBlackCard.thread = nil
+        AutoBlackCard.running = false
+    end))
+end
+
+function AutoBlackCard.Stop(self)
+    State.AutoBlackCard = false
+    if self.thread then
+        pcall(task.cancel, self.thread)
+        self.thread = nil
+    end
+    self.running = false
+end
+
+function AutoBlackCard.SetEnabled(self, on)
+    local was = State.AutoBlackCard
+    State.AutoBlackCard = on and true or false
+    if on then
+        print("[犯罪模拟器] 黑卡自动取款: 已开启（手持黑卡靠近刷卡机自动执行）")
+        self:Start()
+    else
+        self:Stop()
+        if was then print("[犯罪模拟器] 黑卡自动取款: 已关闭") end
+    end
+end
+
+function AutoBlackCard.SelfCheck(self)
+    local card = AutoBlackCard.HeldCard()
+    local swiper = AutoBlackCard.FindSwiper()
+    local lines = {
+        "开关: " .. (State.AutoBlackCard and "开" or "关")
+            .. " | 运行中: " .. tostring(self.running)
+            .. " | 已处理卡数: " .. tostring((function()
+                local n = 0
+                for _ in pairs(self.processed) do n = n + 1 end
+                return n
+            end)()),
+    }
+    if card then
+        table.insert(lines, "手持黑卡: " .. AutoBlackCard.FullName(card)
+            .. " | " .. AutoBlackCard.NameOf(card)
+            .. " | 锁定=" .. tostring(AutoBlackCard.IsLocked(card)))
+    else
+        table.insert(lines, "手持黑卡: 无")
+    end
+    if swiper then
+        table.insert(lines, string.format("最近刷卡机: %s（%.1f studs）",
+            AutoBlackCard.FullName(swiper), AutoBlackCard.Distance(swiper)))
+    else
+        table.insert(lines, "最近刷卡机: 无")
+    end
+    table.insert(lines, "CardCharge: " .. (AutoBlackCard.GetRemote() and "已找到" or "未找到"))
+    return table.concat(lines, "\n")
+end
+
 local MainPage = CreatePage("主要")
 CreateToggle(MainPage, "近战杀戮光环 (直调 AxeHit, 不转视角)", "MeleeAuraEnabled", State.MeleeAuraEnabled, function(v)
     State.MeleeAuraEnabled = v
@@ -862,6 +1085,22 @@ CreateToggle(MainPage, "绘制近战光环攻击目标 (点)", "MeleeAuraShowTar
 CreateSlider(MainPage, "近战光环间隔 (毫秒)", "MeleeAuraIntervalMs", 700, 2000, State.MeleeAuraIntervalMs, function(v) State.MeleeAuraIntervalMs = v end)
 CreateButton(MainPage, "近战光环自检 (手持 / 远程 / 最近目标)", function()
     if MeleeAuraSelfCheck then MeleeAuraSelfCheck() else print("[犯罪模拟器] 近战光环模块还没就绪") end
+end)
+CreateToggle(MainPage, "自由鼠标 (解锁鼠标指针)", "PowerFreeMouse", State.PowerFreeMouse, function(v) State.PowerFreeMouse = v end)
+CreateToggle(MainPage, "飞行跳 (空格连跳)", "PowerFly", State.PowerFly, function(v) State.PowerFly = v end)
+CreateToggle(MainPage, "自由视角 Freecam (出现 EXIT CAM)", "PowerFreecam", State.PowerFreecam, function(v) State.PowerFreecam = v end)
+CreateToggle(MainPage, "穿墙 (贴墙自动触发)", "PowerWall", State.PowerWall, function(v) State.PowerWall = v end)
+CreateButton(MainPage, "立即触发一次穿墙", function()
+    if CRIME_Power and CRIME_Power.WallTrigger then CRIME_Power.WallTrigger() end
+end)
+CreateToggle(MainPage, "摔落保护", "PowerFall", State.PowerFall, function(v) State.PowerFall = v end)
+CreateToggle(MainPage, "自动扎带 (ZipTie 互动提示)", "PowerAutoZip", State.PowerAutoZip, function(v) State.PowerAutoZip = v end)
+CreateButton(MainPage, "功能自检 (鼠标 / 视角 / 穿墙 / 扎带)", function()
+    if CRIME_Power and CRIME_Power.SelfCheck then
+        print("[犯罪模拟器] 功能自检:\n" .. CRIME_Power:SelfCheck())
+    else
+        print("[犯罪模拟器] 功能自检: 模块还没就绪")
+    end
 end)
 
 local DrawPage = CreatePage("绘制")
@@ -881,6 +1120,20 @@ CreateSlider(DrawPage, "NPC 最远显示距离", "NPCESPMaxDist", 50, 3000, Stat
 CreateSlider(DrawPage, "NPC 最多显示数量", "NPCESPLimit", 1, 200, State.NPCESPLimit, function(v) State.NPCESPLimit = v end)
 CreateInput(DrawPage, "NPC 只看名字包含…(留空=全部，回车生效)", function(text)
     State.NPCNameFilter = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end)
+CreateToggle(DrawPage, "NPC 分类·普通 NPC", "NPCTagNpc", State.NPCTagNpc, function(v) State.NPCTagNpc = v end)
+CreateToggle(DrawPage, "NPC 分类·警察", "NPCTagCop", State.NPCTagCop, function(v) State.NPCTagCop = v end)
+CreateToggle(DrawPage, "NPC 分类·守卫", "NPCTagGuard", State.NPCTagGuard, function(v) State.NPCTagGuard = v end)
+CreateToggle(DrawPage, "NPC 分类·狗", "NPCTagDog", State.NPCTagDog, function(v) State.NPCTagDog = v end)
+CreateToggle(DrawPage, "NPC 骨骼", "NPCESPSkeleton", State.NPCESPSkeleton, function(v) State.NPCESPSkeleton = v end)
+CreateToggle(DrawPage, "NPC 视线检测 (只画看得见的)", "NPCESPLOS", State.NPCESPLOS, function(v) State.NPCESPLOS = v end)
+CreateToggle(DrawPage, "NPC 跳过倒地 / 眩晕", "NPCESPSkipDowned", State.NPCESPSkipDowned, function(v) State.NPCESPSkipDowned = v end)
+CreateButton(DrawPage, "绘制环境自检 (Drawing / Highlight / Hook)", function()
+    if CRIME_Power and CRIME_Power.SelfCheck then
+        print("[犯罪模拟器] 环境自检:\n" .. CRIME_Power:SelfCheck())
+    else
+        print("[犯罪模拟器] 环境自检: 模块还没就绪")
+    end
 end)
 
 local LootPage = CreatePage("变卖物")
@@ -910,6 +1163,12 @@ end)
 CreateButton(LootPage, "变卖物诊断 (打印候选物品)", function()
     if LootDiagnostic then LootDiagnostic() else print("[犯罪模拟器] 变卖物模块还没就绪") end
 end)
+CreateToggle(LootPage, "手持黑卡靠近刷卡机自动取款", "AutoBlackCard", State.AutoBlackCard, function(v)
+    AutoBlackCard:SetEnabled(v)
+end)
+CreateButton(LootPage, "黑卡自动取款自检 (手持 / 刷卡机 / 远程)", function()
+    print("[犯罪模拟器] 黑卡自动取款自检:\n" .. AutoBlackCard:SelfCheck())
+end)
 
 local AimPage = CreatePage("自瞄")
 CreateToggle(AimPage, "开启自瞄 (按住右键 / 移动端悬浮按钮)", "AimEnabled", State.AimEnabled, function(v)
@@ -926,6 +1185,20 @@ CreateToggle(AimPage, "显示 FOV 圈", "ShowFOV", State.ShowFOV, function(v) St
 CreateToggle(AimPage, "自瞄锁 (锁定目标后不再换人)", "AimStickyLock", State.AimStickyLock, function(v) State.AimStickyLock = v end)
 CreateSlider(AimPage, "自瞄范围 (同时是 FOV 圈大小)", "NPCAimFOV", 20, 800, State.NPCAimFOV, function(v) State.NPCAimFOV = v end)
 CreateSlider(AimPage, "自瞄最远距离 (studs)", "NPCAimMaxDist", 50, 1000, State.NPCAimMaxDist, function(v) State.NPCAimMaxDist = v end)
+CreateToggle(AimPage, "枪械静默自瞄 (改写 GunFire 弹道, 视角不动)", "SilentAimEnabled", State.SilentAimEnabled, function(v) State.SilentAimEnabled = v end)
+CreateToggle(AimPage, "静默自瞄玩家", "SilentAimPlayers", State.SilentAimPlayers, function(v) State.SilentAimPlayers = v end)
+CreateToggle(AimPage, "静默自瞄 NPC", "SilentAimNPC", State.SilentAimNPC, function(v) State.SilentAimNPC = v end)
+CreateToggle(AimPage, "静默自瞄穿墙检测 (只打看得见的)", "SilentAimWall", State.SilentAimWall, function(v) State.SilentAimWall = v end)
+CreateToggle(AimPage, "静默自瞄零扩散 (需 GunShot 模块)", "SilentAimNoSpread", State.SilentAimNoSpread, function(v) State.SilentAimNoSpread = v end)
+CreateSlider(AimPage, "静默自瞄范围 (FOV 像素半径)", "SilentAimFOV", 20, 800, State.SilentAimFOV, function(v) State.SilentAimFOV = v end)
+CreateSlider(AimPage, "静默自瞄最远距离 (studs)", "SilentAimMaxDist", 50, 1000, State.SilentAimMaxDist, function(v) State.SilentAimMaxDist = v end)
+CreateButton(AimPage, "静默自瞄自检 (远程 / Hook / GUNS)", function()
+    if CRIME_SilentAim and CRIME_SilentAim.SelfCheck then
+        print("[犯罪模拟器] 静默自瞄自检:\n" .. CRIME_SilentAim:SelfCheck())
+    else
+        print("[犯罪模拟器] 静默自瞄自检: 模块还没就绪")
+    end
+end)
 
 do
 local ConfigPage = CreatePage("配置")
@@ -1199,6 +1472,7 @@ local function HideESP(esp)
     if esp.Health then esp.Health.Visible = false end
     if esp.Tracer then esp.Tracer.Visible = false end
     if esp.Highlight then esp.Highlight.Enabled = false end
+    if esp.Tag then esp.Tag.Enabled = false end
 end
 
 local function RemoveESP(player)
@@ -1210,6 +1484,7 @@ local function RemoveESP(player)
         if obj then pcall(function() obj:Remove() end) end
     end
     if esp.Highlight then pcall(function() esp.Highlight:Destroy() end) end
+    if esp.Tag then pcall(function() esp.Tag:Destroy() end) end
 end
 
 ClearAllESP = function()
@@ -1221,7 +1496,6 @@ end
 local function CreateESP(player)
     if player == LocalPlayer then return end
     if ESPObjects[player] then RemoveESP(player) end
-    if not HasDrawing then return end
     local esp = {}
     pcall(function()
         local Box = Drawing.new("Square"); Box.Thickness = 1.5; Box.Filled = false; Box.Visible = false
@@ -1238,6 +1512,56 @@ local function CreateESP(player)
         Highlight.Parent = ESPFolder
         esp.Highlight = Highlight
     end)
+    if not HasDrawing then
+        pcall(function()
+            local bg = Instance.new("BillboardGui")
+            bg.Name = "CRIME_PlayerTag"
+            bg.Size = UDim2.fromOffset(190, 54)
+            bg.StudsOffset = Vector3.new(0, 3.4, 0)
+            bg.AlwaysOnTop = true
+            bg.LightInfluence = 0
+            bg.MaxDistance = 0
+            bg.Enabled = false
+            bg.Parent = PlayerGui
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Name = "Name"
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.Size = UDim2.fromScale(1, 0.36)
+            nameLbl.Position = UDim2.fromScale(0, 0)
+            nameLbl.TextScaled = true
+            nameLbl.Font = Enum.Font.GothamBold
+            nameLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+            nameLbl.TextStrokeTransparency = 0.3
+            nameLbl.Text = ""
+            nameLbl.Parent = bg
+            local healthLbl = Instance.new("TextLabel")
+            healthLbl.Name = "Health"
+            healthLbl.BackgroundTransparency = 1
+            healthLbl.Size = UDim2.fromScale(1, 0.3)
+            healthLbl.Position = UDim2.fromScale(0, 0.34)
+            healthLbl.TextScaled = true
+            healthLbl.Font = Enum.Font.Gotham
+            healthLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+            healthLbl.TextStrokeTransparency = 0.4
+            healthLbl.Text = ""
+            healthLbl.Parent = bg
+            local distLbl = Instance.new("TextLabel")
+            distLbl.Name = "Distance"
+            distLbl.BackgroundTransparency = 1
+            distLbl.Size = UDim2.fromScale(1, 0.3)
+            distLbl.Position = UDim2.fromScale(0, 0.66)
+            distLbl.TextScaled = true
+            distLbl.Font = Enum.Font.Gotham
+            distLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+            distLbl.TextStrokeTransparency = 0.4
+            distLbl.Text = ""
+            distLbl.Parent = bg
+            esp.Tag = bg
+            esp.TagName = nameLbl
+            esp.TagHealth = healthLbl
+            esp.TagDistance = distLbl
+        end)
+    end
     ESPObjects[player] = esp
 end
 
@@ -1307,6 +1631,27 @@ Track(RunService.RenderStepped:Connect(function()
                 elseif esp.Highlight then
                     esp.Highlight.Enabled = false
                 end
+                if esp.Tag then
+                    esp.Tag.Adornee = char
+                    esp.Tag.Enabled = true
+                    if esp.TagName then
+                        esp.TagName.Text = player.Name .. (drawTeammate and " [队友]" or "")
+                        esp.TagName.TextColor3 = rowColor
+                        esp.TagName.Visible = State.ESPName and true or false
+                    end
+                    if esp.TagHealth then
+                        esp.TagHealth.Text = "HP: " .. math.floor(hum.Health)
+                        esp.TagHealth.TextColor3 = rowColor
+                        esp.TagHealth.Visible = State.ESPHealth and true or false
+                    end
+                    if esp.TagDistance then
+                        local okPivot2, pivot2 = pcall(function() return char:GetPivot() end)
+                        local px = okPivot2 and pivot2 and pivot2.Position or char.Position
+                        esp.TagDistance.Text = math.floor((px - myPos).Magnitude) .. "m"
+                        esp.TagDistance.TextColor3 = rowColor
+                        esp.TagDistance.Visible = State.ESPDistance and true or false
+                    end
+                end
                 if not esp.Box then return end
 
                 local cf, sz = char:GetBoundingBox()
@@ -1357,8 +1702,24 @@ local NPCLastScan = 0
 local NPC_COLOR = Color3.fromRGB(255, 120, 40)
 CRIME_NPC_HL_LIMIT = 24
 
+local NPC_CATEGORY_COLORS = {
+    Npc = Color3.fromRGB(140, 255, 160),
+    Cop = Color3.fromRGB(90, 170, 255),
+    Guard = Color3.fromRGB(255, 170, 70),
+    Dog = Color3.fromRGB(255, 130, 220),
+    Other = NPC_COLOR,
+}
+local NPC_CATEGORY_TAGS = { "Npc", "Cop", "Guard", "Dog" }
+local NPC_CATEGORY = setmetatable({}, { __mode = "k" })
+
+local NPC_CollectionService = nil
+pcall(function() NPC_CollectionService = game:GetService("CollectionService") end)
+
+local NPC_BILLBOARD_GUI = nil
+local NPC_FRAME_GUI = nil
+
 local function NPCNeeded()
-    return State.NPCESPEnabled or State.NPCAimEnabled
+    return State.NPCESPEnabled or State.NPCAimEnabled or State.SilentAimEnabled
 end
 
 local function GetHumanoid(model)
@@ -1400,6 +1761,279 @@ local function IsNPCModel(model)
     return IsNPCAlive(model)
 end
 
+local function NPCServerNow()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    if ok and type(t) == "number" then return t end
+    return os.time()
+end
+
+local function NPCDowned(model)
+    if model:GetAttribute("Pose") == "Out" then return true end
+    local untilAt = model:GetAttribute("KnockedOutUntil")
+    if untilAt == nil then return false end
+    if type(untilAt) ~= "number" then return true end
+    return untilAt > NPCServerNow()
+end
+
+local function NPCCategory(model)
+    local c = NPC_CATEGORY[model]
+    if c then return c end
+    c = "Other"
+    if NPC_CollectionService then
+        for _, tag in ipairs(NPC_CATEGORY_TAGS) do
+            local ok, has = pcall(function() return NPC_CollectionService:HasTag(model, tag) end)
+            if ok and has then
+                c = tag
+                break
+            end
+        end
+    end
+    NPC_CATEGORY[model] = c
+    return c
+end
+
+local function NPCCategoryColor(model)
+    return NPC_CATEGORY_COLORS[NPCCategory(model)] or NPC_COLOR
+end
+
+local function NPCCategoryEnabled(model)
+    local c = NPCCategory(model)
+    if c == "Npc" then return State.NPCTagNpc ~= false end
+    if c == "Cop" then return State.NPCTagCop ~= false end
+    if c == "Guard" then return State.NPCTagGuard ~= false end
+    if c == "Dog" then return State.NPCTagDog ~= false end
+    return true
+end
+
+local NPC_LOS_PARAMS = RaycastParams.new()
+NPC_LOS_PARAMS.FilterType = Enum.RaycastFilterType.Exclude
+
+local function NPCVisibleFromCamera(cam, model, part)
+    if not State.NPCESPLOS then return true end
+    if not (cam and part and part.Parent) then return true end
+    local origin = cam.CFrame.Position
+    local dir = part.Position - origin
+    if dir.Magnitude < 0.1 then return true end
+    local exclude = {}
+    local ch = LocalPlayer.Character
+    if ch then exclude[#exclude + 1] = ch end
+    exclude[#exclude + 1] = model
+    NPC_LOS_PARAMS.FilterDescendantsInstances = exclude
+    local ok, hit = pcall(function() return workspace:Raycast(origin, dir, NPC_LOS_PARAMS) end)
+    if not ok or not hit then return true end
+    return hit.Instance == model or hit.Instance:IsDescendantOf(model)
+end
+
+local NPC_RIG_LINKS = {
+    { "Head", "UpperTorso" }, { "Head", "Torso" },
+    { "UpperTorso", "LowerTorso" }, { "UpperTorso", "Torso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" }, { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" }, { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+    { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+
+local function NPCGetRigParts(model)
+    local list = {}
+    for i = 1, #NPC_RIG_LINKS do
+        local link = NPC_RIG_LINKS[i]
+        local a = model:FindFirstChild(link[1])
+        local b = model:FindFirstChild(link[2])
+        if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+            list[#list + 1] = { a, b }
+        end
+    end
+    return list
+end
+
+local function NPCGetBillboardGui()
+    if NPC_BILLBOARD_GUI and NPC_BILLBOARD_GUI.Parent then return NPC_BILLBOARD_GUI end
+    local ok, container = pcall(function() return PlayerGui end)
+    if not ok or not container then return nil end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "CRIME_NPC_TAGS"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 2147483645
+    pcall(function() gui.Parent = container end)
+    NPC_BILLBOARD_GUI = gui
+    return gui
+end
+
+local function NPCGetFrameGui()
+    if NPC_FRAME_GUI and NPC_FRAME_GUI.Parent then return NPC_FRAME_GUI end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "CRIME_NPC_BONES"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 2147483644
+    pcall(function() gui.Parent = GetESPContainer() end)
+    NPC_FRAME_GUI = gui
+    return gui
+end
+
+local function NPCCreateTag(model, color)
+    local gui = NPCGetBillboardGui()
+    if not gui then return nil end
+    local bg = Instance.new("BillboardGui")
+    bg.Name = "CRIME_NPC_TAG"
+    bg.Size = UDim2.fromOffset(170, 54)
+    bg.StudsOffset = Vector3.new(0, 3.2, 0)
+    bg.AlwaysOnTop = true
+    bg.LightInfluence = 0
+    bg.MaxDistance = 0
+    bg.Enabled = false
+    bg.Adornee = model
+    bg.Parent = gui
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Name = "Name"
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Size = UDim2.fromScale(1, 0.34)
+    nameLbl.Position = UDim2.fromScale(0, 0)
+    nameLbl.TextScaled = true
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    nameLbl.TextStrokeTransparency = 0.3
+    nameLbl.TextColor3 = color
+    nameLbl.Text = ""
+    nameLbl.Parent = bg
+    local healthLbl = Instance.new("TextLabel")
+    healthLbl.Name = "Health"
+    healthLbl.BackgroundTransparency = 1
+    healthLbl.Size = UDim2.fromScale(1, 0.3)
+    healthLbl.Position = UDim2.fromScale(0, 0.32)
+    healthLbl.TextScaled = true
+    healthLbl.Font = Enum.Font.Gotham
+    healthLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    healthLbl.TextStrokeTransparency = 0.4
+    healthLbl.TextColor3 = color
+    healthLbl.Text = ""
+    healthLbl.Parent = bg
+    local distLbl = Instance.new("TextLabel")
+    distLbl.Name = "Distance"
+    distLbl.BackgroundTransparency = 1
+    distLbl.Size = UDim2.fromScale(1, 0.3)
+    distLbl.Position = UDim2.fromScale(0, 0.64)
+    distLbl.TextScaled = true
+    distLbl.Font = Enum.Font.Gotham
+    distLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    distLbl.TextStrokeTransparency = 0.4
+    distLbl.TextColor3 = color
+    distLbl.Text = ""
+    distLbl.Parent = bg
+    return { Gui = bg, Name = nameLbl, Health = healthLbl, Distance = distLbl }
+end
+
+local function NPCHideTag(tag)
+    if tag and tag.Gui then tag.Gui.Enabled = false end
+end
+
+local function NPCDestroyTag(tag)
+    if tag and tag.Gui then pcall(function() tag.Gui:Destroy() end) end
+end
+
+local function NPCCreateRig(model)
+    local parts = NPCGetRigParts(model)
+    if #parts == 0 then return nil end
+    local rig = { Parts = parts }
+    if HasDrawing then
+        local lines = {}
+        for i = 1, #parts do
+            local ok, line = pcall(function() return Drawing.new("Line") end)
+            if not ok or not line then return nil end
+            line.Thickness = 1
+            line.Transparency = 0.25
+            line.Visible = false
+            lines[i] = line
+        end
+        rig.Lines = lines
+    else
+        local gui = NPCGetFrameGui()
+        if not gui then return nil end
+        local frames = {}
+        for i = 1, #parts do
+            local f = Instance.new("Frame")
+            f.Name = "CRIME_NPC_BONE"
+            f.AnchorPoint = Vector2.new(0.5, 0.5)
+            f.Size = UDim2.fromOffset(1, 2)
+            f.BorderSizePixel = 0
+            f.BackgroundTransparency = 0.25
+            f.Visible = false
+            f.Parent = gui
+            frames[i] = f
+        end
+        rig.Frames = frames
+    end
+    return rig
+end
+
+local function NPCHideRig(esp)
+    local rig = esp.Rig
+    if not rig then return end
+    if rig.Lines then
+        for i = 1, #rig.Lines do
+            if rig.Lines[i].Visible then rig.Lines[i].Visible = false end
+        end
+    end
+    if rig.Frames then
+        for i = 1, #rig.Frames do
+            if rig.Frames[i].Visible then rig.Frames[i].Visible = false end
+        end
+    end
+end
+
+local function NPCDrawRig(esp, cam, color)
+    if not State.NPCESPSkeleton then
+        NPCHideRig(esp)
+        return
+    end
+    if not esp.Rig then esp.Rig = NPCCreateRig(esp.Model) end
+    local rig = esp.Rig
+    if not rig then return end
+    local parts = rig.Parts
+    for i = 1, #parts do
+        local a = parts[i][1]
+        local b = parts[i][2]
+        if a.Parent and b.Parent then
+            local va, onA = cam:WorldToViewportPoint(a.Position)
+            local vb, onB = cam:WorldToViewportPoint(b.Position)
+            if onA and onB and va.Z > 0 and vb.Z > 0 then
+                if rig.Lines then
+                    local line = rig.Lines[i]
+                    line.From = Vector2.new(va.X, va.Y)
+                    line.To = Vector2.new(vb.X, vb.Y)
+                    line.Color = color
+                    line.Visible = true
+                elseif rig.Frames then
+                    local frame = rig.Frames[i]
+                    local dx = vb.X - va.X
+                    local dy = vb.Y - va.Y
+                    local len = math.sqrt(dx * dx + dy * dy)
+                    if len > 1 then
+                        frame.Size = UDim2.fromOffset(len, 2)
+                        frame.Position = UDim2.fromOffset((va.X + vb.X) * 0.5, (va.Y + vb.Y) * 0.5)
+                        frame.Rotation = math.deg(math.atan2(dy, dx))
+                        frame.BackgroundColor3 = color
+                        frame.Visible = true
+                    elseif frame.Visible then
+                        frame.Visible = false
+                    end
+                end
+            else
+                if rig.Lines and rig.Lines[i].Visible then rig.Lines[i].Visible = false end
+                if rig.Frames and rig.Frames[i].Visible then rig.Frames[i].Visible = false end
+            end
+        else
+            if rig.Lines and rig.Lines[i].Visible then rig.Lines[i].Visible = false end
+            if rig.Frames and rig.Frames[i].Visible then rig.Frames[i].Visible = false end
+        end
+    end
+end
+
 local function HideNPCESP(esp)
     if esp.Box then esp.Box.Visible = false end
     if esp.Name then esp.Name.Visible = false end
@@ -1407,6 +2041,8 @@ local function HideNPCESP(esp)
     if esp.Distance then esp.Distance.Visible = false end
     if esp.Tracer then esp.Tracer.Visible = false end
     if esp.Highlight then esp.Highlight.Enabled = false end
+    if esp.Tag then NPCHideTag(esp.Tag) end
+    NPCHideRig(esp)
 end
 
 local function RemoveNPCESP(model)
@@ -1418,6 +2054,16 @@ local function RemoveNPCESP(model)
         if obj then pcall(function() obj:Remove() end) end
     end
     if esp.Highlight then pcall(function() esp.Highlight:Destroy() end) end
+    NPCDestroyTag(esp.Tag)
+    if esp.Rig then
+        if esp.Rig.Lines then
+            for i = 1, #esp.Rig.Lines do pcall(function() esp.Rig.Lines[i]:Remove() end) end
+        end
+        if esp.Rig.Frames then
+            for i = 1, #esp.Rig.Frames do pcall(function() esp.Rig.Frames[i]:Destroy() end) end
+        end
+    end
+    NPC_CATEGORY[model] = nil
 end
 
 ClearAllNPCESP = function()
@@ -1427,8 +2073,19 @@ ClearAllNPCESP = function()
     NPCCache = {}
 end
 
+CRIME_NPC_Cleanup = function()
+    if NPC_BILLBOARD_GUI then
+        pcall(function() NPC_BILLBOARD_GUI:Destroy() end)
+        NPC_BILLBOARD_GUI = nil
+    end
+    if NPC_FRAME_GUI then
+        pcall(function() NPC_FRAME_GUI:Destroy() end)
+        NPC_FRAME_GUI = nil
+    end
+end
+
 local function CreateNPCESP(model)
-    local esp = {}
+    local esp = { Model = model }
     if HasDrawing then
         local ok = pcall(function()
             esp.Box = Drawing.new("Square"); esp.Box.Thickness = 1.5; esp.Box.Filled = false; esp.Box.Visible = false
@@ -1438,6 +2095,8 @@ local function CreateNPCESP(model)
             esp.Tracer = Drawing.new("Line"); esp.Tracer.Thickness = 1; esp.Tracer.Transparency = 0.7; esp.Tracer.Visible = false
         end)
         if not ok then return nil end
+    else
+        esp.Tag = NPCCreateTag(model, NPC_COLOR)
     end
     pcall(function()
         local hl = Instance.new("Highlight")
@@ -1452,26 +2111,33 @@ local function CreateNPCESP(model)
         hl.Parent = ESPFolder or PlayerGui
         esp.Highlight = hl
     end)
-    if not esp.Box and not esp.Highlight then return nil end
+    if not esp.Box and not esp.Highlight and not esp.Tag then return nil end
     NPCESPObjects[model] = esp
     return esp
 end
 
 local function NPCScan()
     pcall(function()
+        if NPC_CollectionService then
+            for _, tag in ipairs(NPC_CATEGORY_TAGS) do
+                local ok, tagged = pcall(function() return NPC_CollectionService:GetTagged(tag) end)
+                if ok and tagged then
+                    for _, m in ipairs(tagged) do
+                        if m:IsA("Model") and IsNPCModel(m) then
+                            NPCCache[m] = true
+                            NPC_CATEGORY[m] = tag
+                        end
+                    end
+                end
+            end
+        end
         local all = workspace:GetDescendants()
-        local owners = {}
         for _, obj in ipairs(all) do
             if obj:IsA("Humanoid") then
                 local m = obj.Parent
                 while m and not m:IsA("Model") do m = m.Parent end
-                if m and m ~= LocalPlayer.Character and not Players:GetPlayerFromCharacter(m) then
-                    owners[m] = true
-                end
+                if m and IsNPCModel(m) then NPCCache[m] = true end
             end
-        end
-        for model in pairs(owners) do
-            if model.Parent then NPCCache[model] = true end
         end
     end)
 end
@@ -1513,6 +2179,26 @@ Track(workspace.DescendantAdded:Connect(function(obj)
     end
 end))
 
+if NPC_CollectionService then
+    for _, tag in ipairs(NPC_CATEGORY_TAGS) do
+        local getSignal = NPC_CollectionService.GetInstanceAddedSignal
+        local signal = nil
+        if type(getSignal) == "function" then
+            local ok, s = pcall(function() return NPC_CollectionService:GetInstanceAddedSignal(tag) end)
+            if ok then signal = s end
+        end
+        if signal then
+            Track(signal:Connect(function(inst)
+                if IsClosing or not NPCNeeded() then return end
+                if inst:IsA("Model") and IsNPCModel(inst) then
+                    NPCCache[inst] = true
+                    NPC_CATEGORY[inst] = tag
+                end
+            end))
+        end
+    end
+end
+
 Track(RunService.RenderStepped:Connect(function()
     if IsClosing then return end
     if not (State.ESPEnabled and State.NPCESPEnabled) then
@@ -1521,14 +2207,15 @@ Track(RunService.RenderStepped:Connect(function()
     end
     local draw = HasDrawing
     local wantHL = State.ESPHighlight and true or false
-    if not draw and not wantHL then
+    local wantTag = not draw
+    if not draw and not wantHL and not wantTag then
         for _, esp in pairs(NPCESPObjects) do HideNPCESP(esp) end
         return
     end
     local cam = workspace.CurrentCamera
     if not cam then return end
-    local limit = State.NPCESPLimit
-    local maxDist = State.NPCESPMaxDist
+    local limit = State.NPCESPLimit or 60
+    local maxDist = State.NPCESPMaxDist or 200
     local hlLimit = tonumber(CRIME_NPC_HL_LIMIT) or 24
     local tracked, hlOn = 0, 0
     for m in pairs(NPCESPObjects) do
@@ -1541,26 +2228,35 @@ Track(RunService.RenderStepped:Connect(function()
 
     for model in pairs(NPCCache) do
         local nameOk = NPCMatchesFilter(model)
+        local categoryOk = NPCCategoryEnabled(model)
         local esp = NPCESPObjects[model]
-        if not esp and nameOk and tracked < limit then
+        if not esp and nameOk and categoryOk and tracked < limit then
             esp = CreateNPCESP(model)
-            if esp then tracked = tracked + 1 end
+            if esp then
+                tracked = tracked + 1
+                if esp.Highlight and esp.Highlight.Enabled then hlOn = hlOn + 1 end
+            end
         end
         if esp then
             local hum = model.Parent and GetHumanoid(model)
-            if not nameOk or not model:IsDescendantOf(workspace) or not IsNPCAlive(model) then
+            local part = model.Parent and GetNPCPart(model)
+            local downed = State.NPCESPSkipDowned and NPCDowned(model)
+            local visible = nameOk and categoryOk and not downed
+                and model:IsDescendantOf(workspace) and IsNPCAlive(model) and part ~= nil
+            local dist = 0
+            if visible then
+                dist = (part.Position - cam.CFrame.Position).Magnitude
+                if dist > maxDist then visible = false end
+            end
+            if visible then
+                visible = NPCVisibleFromCamera(cam, model, part)
+            end
+            if not visible then
                 if esp.Highlight and esp.Highlight.Enabled then hlOn = math.max(hlOn - 1, 0) end
                 HideNPCESP(esp)
             else
+                local color = NPCCategoryColor(model)
                 pcall(function()
-                    local cf, sz = model:GetBoundingBox()
-                    local dist = (cf.Position - cam.CFrame.Position).Magnitude
-                    if dist > maxDist then
-                        if esp.Highlight and esp.Highlight.Enabled then hlOn = math.max(hlOn - 1, 0) end
-                        HideNPCESP(esp)
-                        return
-                    end
-
                     if esp.Highlight then
                         if wantHL and (esp.Highlight.Enabled or hlOn < hlLimit) then
                             if esp.Highlight.Adornee ~= model then esp.Highlight.Adornee = model end
@@ -1568,21 +2264,45 @@ Track(RunService.RenderStepped:Connect(function()
                                 esp.Highlight.Enabled = true
                                 hlOn = hlOn + 1
                             end
+                            esp.Highlight.FillColor = color
+                            esp.Highlight.OutlineColor = color
                         elseif esp.Highlight.Enabled then
                             esp.Highlight.Enabled = false
                             hlOn = math.max(hlOn - 1, 0)
                         end
                     end
 
+                    if esp.Tag then
+                        esp.Tag.Gui.Adornee = part
+                        esp.Tag.Gui.Enabled = true
+                        if esp.Tag.Name then
+                            esp.Tag.Name.Text = model.Name
+                            esp.Tag.Name.TextColor3 = color
+                            esp.Tag.Name.Visible = State.ESPName ~= false
+                        end
+                        if esp.Tag.Health then
+                            esp.Tag.Health.Text = hum and ("HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)) or ""
+                            esp.Tag.Health.TextColor3 = color
+                            esp.Tag.Health.Visible = State.ESPHealth == true and hum ~= nil
+                        end
+                        if esp.Tag.Distance then
+                            esp.Tag.Distance.Text = math.floor(dist) .. "m"
+                            esp.Tag.Distance.TextColor3 = color
+                            esp.Tag.Distance.Visible = State.ESPDistance ~= false
+                        end
+                    end
+
+                    NPCDrawRig(esp, cam, color)
+
                     if not (draw and esp.Box) then return end
 
+                    local cf, sz = model:GetBoundingBox()
                     local corners = {
                         cf * CFrame.new(-sz.X/2, -sz.Y/2, -sz.Z/2), cf * CFrame.new( sz.X/2, -sz.Y/2, -sz.Z/2),
                         cf * CFrame.new( sz.X/2,  sz.Y/2, -sz.Z/2), cf * CFrame.new(-sz.X/2,  sz.Y/2, -sz.Z/2),
                         cf * CFrame.new(-sz.X/2, -sz.Y/2,  sz.Z/2), cf * CFrame.new( sz.X/2, -sz.Y/2,  sz.Z/2),
                         cf * CFrame.new( sz.X/2,  sz.Y/2,  sz.Z/2), cf * CFrame.new(-sz.X/2,  sz.Y/2,  sz.Z/2)
                     }
-
                     local minX, minY, maxX, maxY, onScreen = math.huge, math.huge, -math.huge, -math.huge, false
                     for _, corner in ipairs(corners) do
                         local pos, onScr = cam:WorldToViewportPoint(corner.Position)
@@ -1594,22 +2314,22 @@ Track(RunService.RenderStepped:Connect(function()
                     end
 
                     if onScreen then
-                        esp.Box.Color = NPC_COLOR; esp.Box.Size = Vector2.new(maxX - minX, maxY - minY)
+                        esp.Box.Color = color; esp.Box.Size = Vector2.new(maxX - minX, maxY - minY)
                         esp.Box.Position = Vector2.new(minX, minY); esp.Box.Visible = State.ESPBox
-                        esp.Name.Text = model.Name; esp.Name.Color = NPC_COLOR
+                        esp.Name.Text = model.Name; esp.Name.Color = color
                         esp.Name.Position = Vector2.new((minX + maxX)/2, minY - 18); esp.Name.Visible = State.ESPName
                         if hum then
                             esp.Health.Text = "HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)
-                            esp.Health.Color = NPC_COLOR
+                            esp.Health.Color = color
                             esp.Health.Position = Vector2.new((minX + maxX)/2, minY - 34)
                             esp.Health.Visible = State.ESPHealth
                         else
                             esp.Health.Visible = false
                         end
-                        esp.Distance.Text = math.floor(dist) .. "m"; esp.Distance.Color = NPC_COLOR
+                        esp.Distance.Text = math.floor(dist) .. "m"; esp.Distance.Color = color
                         esp.Distance.Position = Vector2.new((minX + maxX)/2, maxY + 4); esp.Distance.Visible = State.ESPDistance
                         if State.ESPTracer and esp.Tracer then
-                            esp.Tracer.From = Vector2.new(cam.ViewportSize.X / 2, 0); esp.Tracer.To = Vector2.new((minX + maxX)/2, minY); esp.Tracer.Color = NPC_COLOR; esp.Tracer.Visible = true
+                            esp.Tracer.From = Vector2.new(cam.ViewportSize.X / 2, 0); esp.Tracer.To = Vector2.new((minX + maxX)/2, minY); esp.Tracer.Color = color; esp.Tracer.Visible = true
                         elseif esp.Tracer then
                             esp.Tracer.Visible = false
                         end
@@ -1723,7 +2443,7 @@ Track(RunService.RenderStepped:Connect(function()
     if MobileNpcAimBtn then MobileNpcAimBtn.Visible = State.AimEnabled and (State.NPCAimEnabled or State.PlayerAimEnabled) end
 
     local rmb = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
-    local aimActive = State.AimEnabled and (State.NPCAimEnabled or State.PlayerAimEnabled) and (rmb or State.NpcAimMobileActive)
+    local aimActive = State.AimEnabled and (State.NPCAimEnabled or State.PlayerAimEnabled) and (rmb or State.NpcAimMobileActive) and not State.PowerFreecam
 
     if not aimActive then
         AimLockPart = nil
@@ -1760,6 +2480,7 @@ Track(RunService.RenderStepped:Connect(function()
     end
 end))
 
+local function CRIME_RunLootModule()
 local CollectionService = game:GetService("CollectionService")
 
 local LootCache = {}
@@ -2688,7 +3409,10 @@ Track(RunService.RenderStepped:Connect(function(dt)
     LootDrainPending()
     LootRenderPass()
 end))
+end
+CRIME_RunLootModule()
 
+local function CRIME_RunMeleeModule()
 local MeleeAuraLastAt = -math.huge
 local MeleeAuraCount = 0
 local MeleeAuraLastStatusAt = -math.huge
@@ -3018,6 +3742,856 @@ Track(RunService.RenderStepped:Connect(function()
     DrawMeleeRange()
     DrawMeleeTarget()
 end))
+end
+CRIME_RunMeleeModule()
+
+local function CRIME_RunSilentAimModule()
+CRIME_SilentState = CRIME_SilentState or {
+    remote = nil, targetPart = nil, hits = 0, active = false, old = nil,
+}
+
+local SS = CRIME_SilentState
+
+local function isVector3(v)
+    if type(v) ~= "table" then return false end
+    if type(typeof) == "function" then
+        return typeof(v) == "Vector3"
+    end
+    return v.X ~= nil and v.Y ~= nil and v.Z ~= nil
+end
+
+local function findGunFire()
+    local ok, remotes = pcall(function() return ReplicatedStorage:FindFirstChild("Remotes") end)
+    if not ok or not remotes then return nil end
+    local remote = remotes:FindFirstChild("GunFire")
+    if remote and remote:IsA("RemoteEvent") then return remote end
+    return nil
+end
+
+local function findGuns()
+    local ok, shared = pcall(function() return ReplicatedStorage:FindFirstChild("Shared") end)
+    if not ok or not shared then return nil end
+    local module = shared:FindFirstChild("GunShot")
+    if not module then return nil end
+    local ok2, mod = pcall(function() return require(module) end)
+    if ok2 and type(mod) == "table" and type(mod.GUNS) == "table" then return mod.GUNS end
+    return nil
+end
+
+local function applySpread(on)
+    if on then
+        if SS.savedSpread then return true end
+        if not SS.guns then SS.guns = findGuns() end
+        if not SS.guns then return false end
+        SS.savedSpread = {}
+        for name, cfg in pairs(SS.guns) do
+            if type(cfg) == "table" and type(cfg.spread) == "number" then
+                SS.savedSpread[name] = cfg.spread
+                pcall(function() cfg.spread = 0 end)
+            end
+        end
+        return true
+    end
+    if SS.savedSpread then
+        for name, value in pairs(SS.savedSpread) do
+            local cfg = SS.guns and SS.guns[name]
+            if type(cfg) == "table" then pcall(function() cfg.spread = value end) end
+        end
+        SS.savedSpread = nil
+    end
+    return false
+end
+
+local SILENT_LOS = RaycastParams.new()
+SILENT_LOS.FilterType = Enum.RaycastFilterType.Exclude
+
+local function silentVisible(origin, part, model)
+    if not State.SilentAimWall then return true end
+    local dir = part.Position - origin
+    if dir.Magnitude < 0.1 then return true end
+    local exclude = {}
+    local ch = LocalPlayer.Character
+    if ch then exclude[#exclude + 1] = ch end
+    exclude[#exclude + 1] = model
+    SILENT_LOS.FilterDescendantsInstances = exclude
+    local ok, hit = pcall(function() return workspace:Raycast(origin, dir, SILENT_LOS) end)
+    if not ok or not hit then return true end
+    return hit.Instance == model or hit.Instance:IsDescendantOf(model)
+end
+
+local function pickSilentTarget()
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local center = cam.ViewportSize / 2
+    local fov = tonumber(State.SilentAimFOV) or 200
+    local maxDist = tonumber(State.SilentAimMaxDist) or 250
+    local origin = cam.CFrame.Position
+    local best, bestScore, bestPart = nil, fov, nil
+
+    local function test(model, part)
+        if not (part and part.Parent) then return end
+        local dist = (part.Position - origin).Magnitude
+        if dist > maxDist then return end
+        local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local score = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+        if score >= bestScore then return end
+        if not silentVisible(origin, part, model) then return end
+        best, bestScore, bestPart = model, score, part
+    end
+
+    if State.SilentAimPlayers then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer then
+                local sameTeam = LocalPlayer.Team and player.Team and (LocalPlayer.Team == player.Team)
+                local char = player.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not sameTeam and char and hum and hum.Health > 0 then
+                    test(char, char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+                end
+            end
+        end
+    end
+
+    if State.SilentAimNPC then
+        for model in pairs(NPCCache) do
+            if model.Parent and NPCMatchesFilter(model) and NPCCategoryEnabled(model) then
+                local downed = State.NPCESPSkipDowned and NPCDowned(model)
+                if not downed then
+                    local hum = GetHumanoid(model)
+                    if hum and hum.Health > 0 then test(model, GetNPCPart(model)) end
+                end
+            end
+        end
+    end
+
+    if best then return bestPart end
+    return nil
+end
+
+local function installHook()
+    if CRIME_SilentHooked and SS.old then return true end
+    local remote = SS.remote
+    if not remote or not remote.Parent then
+        remote = findGunFire()
+        SS.remote = remote
+    end
+    if not remote then return false, "找不到 Remotes.GunFire" end
+
+    local body = function(self, ...)
+        if self == SS.remote and SS.active and SS.targetPart then
+            local n = select("#", ...)
+            local dir, origin = ...
+            if n >= 2 and isVector3(dir) and isVector3(origin) then
+                local localPos = SS.targetPart.Position
+                SS.hits = SS.hits + 1
+                if n >= 4 then
+                    return SS.old(self, (localPos - origin).Unit, origin, SS.targetPart, localPos)
+                end
+                return SS.old(self, (localPos - origin).Unit, origin, SS.targetPart)
+            end
+        end
+        return SS.old(self, ...)
+    end
+
+    if type(hookmetamethod) == "function" then
+        local ok = pcall(function()
+            local wrap = body
+            if type(newcclosure) == "function" then wrap = newcclosure(body) end
+            local old
+            old = hookmetamethod(game, "__namecall", wrap)
+            SS.old = old
+        end)
+        if ok and SS.old then
+            CRIME_SilentHooked = "hookmetamethod"
+            return true
+        end
+    end
+
+    if type(hookfunction) == "function" then
+        local ok = pcall(function()
+            local old
+            local wrap = function(self, ...) return body(self, ...) end
+            if type(newcclosure) == "function" then wrap = newcclosure(wrap) end
+            old = hookfunction(remote.FireServer, wrap)
+            SS.old = old
+        end)
+        if ok and SS.old then
+            CRIME_SilentHooked = "hookfunction"
+            return true
+        end
+    end
+
+    return false, "执行器不支持 hookmetamethod / hookfunction"
+end
+
+local SilentAim = {}
+CRIME_SilentAim = SilentAim
+
+function SilentAim:SelfCheck()
+    local remote = findGunFire()
+    local guns = SS.guns or findGuns()
+    local lines = {
+        "远程 GunFire: " .. (remote and "已找到" or "未找到"),
+        "Hook 方式: " .. tostring(CRIME_SilentHooked or "未安装"),
+        "射击改写次数: " .. tostring(SS.hits or 0),
+        "当前目标: " .. (SS.targetPart and tostring(SS.targetPart.Name) or "无"),
+        "GunShot.GUNS: " .. (guns and "已读取（零扩散可生效）" or "未读取（零扩散不生效）"),
+        "零扩散: " .. (SS.savedSpread and "已生效" or "未生效"),
+        "Drawing: " .. (HasDrawing and "支持" or "不支持"),
+    }
+    return table.concat(lines, "\n")
+end
+
+function SilentAim:Release()
+    SS.active = false
+    SS.targetPart = nil
+    applySpread(false)
+end
+
+Track(RunService.RenderStepped:Connect(function()
+    if IsClosing then return end
+    local active = State.SilentAimEnabled and (State.SilentAimPlayers or State.SilentAimNPC)
+    SS.active = active and true or false
+    if not active then
+        SS.targetPart = nil
+        if SS.savedSpread then applySpread(false) end
+        return
+    end
+    if not SS.old then
+        local now = os.clock()
+        if now >= (SS.nextTry or 0) then
+            SS.nextTry = now + 1
+            installHook()
+        end
+    end
+    applySpread(State.SilentAimNoSpread)
+    local part = pickSilentTarget()
+    SS.targetPart = part
+end))
+end
+CRIME_RunSilentAimModule()
+
+local function CRIME_RunPowerModule()
+local Power = {}
+CRIME_Power = Power
+
+local ContextActionService = nil
+pcall(function() ContextActionService = game:GetService("ContextActionService") end)
+
+local PowerGui = nil
+local function GetPowerGui()
+    if PowerGui and PowerGui.Parent then return PowerGui end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "CRIME_POWER"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 2147483646
+    gui.Enabled = false
+    pcall(function() gui.Parent = PlayerGui end)
+    PowerGui = gui
+    return gui
+end
+
+local freeMouseBound = false
+local savedCameraMode = nil
+
+local function forceMouse()
+    pcall(function()
+        if LocalPlayer.CameraMode ~= Enum.CameraMode.Classic then
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        end
+    end)
+    pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.Default end)
+    pcall(function() UserInputService.MouseIconEnabled = true end)
+end
+
+local function syncFreeMouse()
+    if State.PowerFreeMouse then
+        if not freeMouseBound then
+            savedCameraMode = LocalPlayer.CameraMode
+            freeMouseBound = true
+            RunService:BindToRenderStep("CRIME_FreeMouse", Enum.RenderPriority.Last.Value, forceMouse)
+            forceMouse()
+        end
+    elseif freeMouseBound then
+        freeMouseBound = false
+        pcall(function() RunService:UnbindFromRenderStep("CRIME_FreeMouse") end)
+        pcall(function() LocalPlayer.CameraMode = savedCameraMode or Enum.CameraMode.Classic end)
+    end
+end
+
+local jumpSignal = nil
+pcall(function() jumpSignal = UserInputService.JumpRequest end)
+if jumpSignal then
+    Track(jumpSignal:Connect(function()
+        if IsClosing or not State.PowerFly then return end
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end) end
+    end))
+end
+
+local Spring = {}
+Spring.__index = Spring
+function Spring.new(freq, pos)
+    local s = setmetatable({}, Spring)
+    s.f, s.p, s.v = freq, pos, pos * 0
+    return s
+end
+function Spring:Update(dt, goal)
+    local f = self.f * 2 * math.pi
+    local p0, v0 = self.p, self.v
+    local offset = goal - p0
+    local decay = math.exp(-f * dt)
+    self.p = goal + (v0 * dt - offset * (f * dt + 1)) * decay
+    self.v = (f * dt * (offset * f - v0) + v0) * decay
+    return self.p
+end
+function Spring:Reset(pos)
+    self.p, self.v = pos, pos * 0
+end
+
+local FCCam = workspace.CurrentCamera
+Track(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    local cam = workspace.CurrentCamera
+    if cam then FCCam = cam end
+end))
+
+local cameraPos = Vector3.new(0, 0, 0)
+local cameraRot = Vector2.new(0, 0)
+local cameraFov = 70
+local fcRunning = false
+local fcSaved = nil
+local velSpring = Spring.new(5, Vector3.new(0, 0, 0))
+local panSpring = Spring.new(5, Vector2.new(0, 0))
+local keyboard = { W = 0, A = 0, S = 0, D = 0, E = 0, Q = 0, Up = 0, Down = 0 }
+local mouseDelta = Vector2.new(0, 0)
+local navSpeed = 1
+local lookTouch = nil
+local fcLook = nil
+local fcPad = nil
+local fcVertical = nil
+local fcExit = nil
+
+local function FallbackNewFrame(parent, name, size, position)
+    local frame = Instance.new("Frame")
+    frame.Name = name
+    frame.Size = size
+    frame.Position = position
+    frame.BackgroundTransparency = 1
+    frame.BorderSizePixel = 0
+    frame.Parent = parent
+    return frame
+end
+
+local function MoveButton(parent, label, key, x, y)
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.fromOffset(54, 54)
+    button.Position = UDim2.fromOffset(x, y)
+    button.BackgroundColor3 = Color3.fromRGB(25, 28, 36)
+    button.BackgroundTransparency = 0.22
+    button.BorderSizePixel = 0
+    button.Text = label
+    button.TextSize = 20
+    button.Font = Enum.Font.GothamBold
+    button.TextColor3 = Color3.fromRGB(235, 240, 255)
+    button.AutoButtonColor = false
+    button.Visible = false
+    button.Parent = parent
+    pcall(function() button.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            keyboard[key] = 1
+            button.BackgroundTransparency = 0
+        end
+    end) end)
+    pcall(function() button.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            keyboard[key] = 0
+            button.BackgroundTransparency = 0.22
+        end
+    end) end)
+    return button
+end
+
+local function BuildFreecamUi()
+    local gui = GetPowerGui()
+    if fcLook then return end
+    fcLook = FallbackNewFrame(gui, "Look", UDim2.fromScale(1, 1), UDim2.fromOffset(0, 0))
+    fcLook.Active = true
+    fcLook.ZIndex = 1
+    fcPad = FallbackNewFrame(gui, "Pad", UDim2.fromOffset(170, 170), UDim2.new(0, 18, 1, -194))
+    fcPad.ZIndex = 3
+    fcVertical = FallbackNewFrame(gui, "Vertical", UDim2.fromOffset(58, 122), UDim2.new(1, -76, 1, -146))
+    fcVertical.ZIndex = 3
+    fcExit = Instance.new("TextButton")
+    fcExit.Size = UDim2.fromOffset(92, 34)
+    fcExit.Position = UDim2.new(1, -106, 0, 14)
+    fcExit.BackgroundColor3 = Color3.fromRGB(120, 40, 40)
+    fcExit.BackgroundTransparency = 0.1
+    fcExit.BorderSizePixel = 0
+    fcExit.Text = "EXIT CAM"
+    fcExit.TextSize = 12
+    fcExit.Font = Enum.Font.GothamBold
+    fcExit.TextColor3 = Color3.fromRGB(255, 230, 230)
+    fcExit.AutoButtonColor = false
+    fcExit.Visible = false
+    fcExit.ZIndex = 4
+    fcExit.Parent = gui
+    MoveButton(fcPad, "▲", "W", 58, 0)
+    MoveButton(fcPad, "◀", "A", 0, 58)
+    MoveButton(fcPad, "▼", "S", 58, 58)
+    MoveButton(fcPad, "▶", "D", 116, 58)
+    MoveButton(fcVertical, "+", "E", 2, 0)
+    MoveButton(fcVertical, "−", "Q", 2, 64)
+    pcall(function() fcLook.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch and not lookTouch then
+            lookTouch = input
+        end
+    end) end)
+    pcall(function() fcLook.InputChanged:Connect(function(input)
+        if input == lookTouch and input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Delta
+            mouseDelta = mouseDelta + Vector2.new(-delta.Y, -delta.X)
+        end
+    end) end)
+    pcall(function() UserInputService.InputEnded:Connect(function(input)
+        if input == lookTouch then lookTouch = nil end
+    end) end)
+    pcall(function() fcExit.MouseButton1Click:Connect(function()
+        SetControl("PowerFreecam", false)
+    end) end)
+end
+
+local function GetFocusDistance(cf)
+    if not FCCam then return 32 end
+    local focusParams = RaycastParams.new()
+    focusParams.FilterType = Enum.RaycastFilterType.Exclude
+    focusParams.FilterDescendantsInstances = { LocalPlayer.Character }
+    local znear = 0.1
+    local minDist = 512
+    local fx, fy, fz = cf.RightVector, cf.UpVector, cf.LookVector
+    local ok, vp = pcall(function() return FCCam.ViewportSize end)
+    if not ok or not vp then return 32 end
+    local projy = 2 * math.tan(math.rad((FCCam.FieldOfView or 70) / 2))
+    local projx = vp.X / vp.Y * projy
+    local minVect = Vector3.new(0, 0, 0)
+    if not (fx and fy and fz) then return 32 end
+    for x = 0, 1, 0.5 do
+        for y = 0, 1, 0.5 do
+            local offset = fx * ((x - 0.5) * projx) - fy * ((y - 0.5) * projy) + fz
+            local origin = cf.Position + offset * znear
+            local ok2, hit = pcall(function() return workspace:Raycast(origin, offset.Unit * minDist, focusParams) end)
+            local dist = minDist
+            if ok2 and hit then dist = (hit.Position - origin).Magnitude end
+            if minDist > dist then
+                minDist = dist
+                minVect = offset.Unit
+            end
+        end
+    end
+    return fz:Dot(minVect) * minDist
+end
+
+local function InputVel(dt)
+    navSpeed = math.clamp(navSpeed + dt * (keyboard.Up - keyboard.Down) * 0.75, 0.01, 4)
+    local move = Vector3.new(
+        keyboard.D - keyboard.A,
+        keyboard.E - keyboard.Q,
+        keyboard.S - keyboard.W
+    )
+    local shift = false
+    pcall(function() shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) end)
+    if shift then move = move * 0.25 end
+    return move * navSpeed
+end
+
+local function InputPan()
+    local pan = mouseDelta * (math.pi / 64)
+    mouseDelta = Vector2.new(0, 0)
+    return pan
+end
+
+local function StepFreecam(dt)
+    if not FCCam then return end
+    local vel = velSpring:Update(dt, InputVel(dt))
+    local pan = panSpring:Update(dt, InputPan())
+    local fov = FCCam.FieldOfView or 70
+    local zoomFactor = math.sqrt(math.tan(math.rad(35)) / math.tan(math.rad(fov / 2)))
+    cameraRot = cameraRot + pan * Vector2.new(0.75, 1) * 8 * (dt / zoomFactor)
+    cameraRot = Vector2.new(
+        math.clamp(cameraRot.X, -math.rad(90), math.rad(90)),
+        cameraRot.Y % (2 * math.pi)
+    )
+    local cf = CFrame.new(cameraPos)
+    if CFrame.fromOrientation then
+        pcall(function() cf = cf * CFrame.fromOrientation(cameraRot.X, cameraRot.Y, 0) end)
+    end
+    pcall(function() cf = cf * CFrame.new(vel * 64 * dt) end)
+    cameraPos = cf.Position
+    pcall(function() FCCam.CFrame = cf end)
+    pcall(function() FCCam.Focus = cf * CFrame.new(0, 0, -GetFocusDistance(cf)) end)
+    pcall(function() FCCam.FieldOfView = cameraFov end)
+end
+
+local function PushState()
+    if not FCCam then return end
+    fcSaved = {}
+    fcSaved.fov = FCCam.FieldOfView
+    fcSaved.type = FCCam.CameraType
+    fcSaved.cf = FCCam.CFrame
+    fcSaved.focus = FCCam.Focus
+    fcSaved.icon = UserInputService.MouseIconEnabled
+    fcSaved.behavior = UserInputService.MouseBehavior
+    pcall(function() FCCam.FieldOfView = 70 end)
+    pcall(function() FCCam.CameraType = Enum.CameraType.Custom end)
+    pcall(function() UserInputService.MouseIconEnabled = true end)
+    pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.Default end)
+end
+
+local function PopState()
+    if not (fcSaved and FCCam) then return end
+    pcall(function() FCCam.FieldOfView = fcSaved.fov or 70 end)
+    pcall(function() FCCam.CameraType = fcSaved.type or Enum.CameraType.Custom end)
+    if fcSaved.cf then pcall(function() FCCam.CFrame = fcSaved.cf end) end
+    if fcSaved.focus then pcall(function() FCCam.Focus = fcSaved.focus end) end
+    pcall(function() UserInputService.MouseIconEnabled = fcSaved.icon == true end)
+    pcall(function() UserInputService.MouseBehavior = fcSaved.behavior or Enum.MouseBehavior.LockCenter end)
+    fcSaved = nil
+end
+
+local function BindFreecamKeys()
+    if ContextActionService then
+        pcall(function()
+            ContextActionService:BindActionAtPriority("CRIME_FreecamKeys", function(_, state, input)
+                local name = input.KeyCode and input.KeyCode.Name
+                if name and keyboard[name] ~= nil then
+                    keyboard[name] = state == Enum.UserInputState.Begin and 1 or 0
+                end
+                return Enum.ContextActionResult.Sink
+            end, false, Enum.ContextActionPriority.High.Value,
+                Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D,
+                Enum.KeyCode.E, Enum.KeyCode.Q, Enum.KeyCode.Up, Enum.KeyCode.Down)
+            ContextActionService:BindActionAtPriority("CRIME_FreecamPan", function(_, _, input)
+                local delta = input.Delta
+                mouseDelta = Vector2.new(-delta.Y, -delta.X)
+                return Enum.ContextActionResult.Sink
+            end, false, Enum.ContextActionPriority.High.Value, Enum.UserInputType.MouseMovement)
+        end)
+        return
+    end
+    Track(UserInputService.InputBegan:Connect(function(input, processed)
+        if processed or not fcRunning then return end
+        local name = input.KeyCode and input.KeyCode.Name
+        if name and keyboard[name] ~= nil then keyboard[name] = 1 end
+    end))
+    Track(UserInputService.InputEnded:Connect(function(input)
+        local name = input.KeyCode and input.KeyCode.Name
+        if name and keyboard[name] ~= nil then keyboard[name] = 0 end
+    end))
+    Track(UserInputService.InputChanged:Connect(function(input)
+        if not fcRunning then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+        local delta = input.Delta
+        mouseDelta = Vector2.new(-delta.Y, -delta.X)
+    end))
+end
+
+local function UnbindFreecamKeys()
+    if ContextActionService then
+        pcall(function() ContextActionService:UnbindAction("CRIME_FreecamKeys") end)
+        pcall(function() ContextActionService:UnbindAction("CRIME_FreecamPan") end)
+    end
+    for key in pairs(keyboard) do keyboard[key] = 0 end
+    mouseDelta = Vector2.new(0, 0)
+    lookTouch = nil
+end
+
+local function StartFreecam()
+    if fcRunning then return true end
+    BuildFreecamUi()
+    if not FCCam then FCCam = workspace.CurrentCamera end
+    if not FCCam then return false end
+    local cf = FCCam.CFrame
+    cameraRot = Vector2.new(0, 0)
+    cameraPos = cf.Position
+    cameraFov = FCCam.FieldOfView or 70
+    velSpring:Reset(Vector3.new(0, 0, 0))
+    panSpring:Reset(Vector2.new(0, 0))
+    PushState()
+    pcall(function() RunService:BindToRenderStep("CRIME_Freecam", Enum.RenderPriority.Camera.Value, StepFreecam) end)
+    BindFreecamKeys()
+    pcall(function() GetPowerGui().Enabled = true end)
+    if fcLook then fcLook.Visible = true end
+    if fcPad then fcPad.Visible = true end
+    if fcVertical then fcVertical.Visible = true end
+    if fcExit then fcExit.Visible = true end
+    fcRunning = true
+    return true
+end
+
+local function StopFreecam()
+    if not fcRunning then return end
+    UnbindFreecamKeys()
+    pcall(function() RunService:UnbindFromRenderStep("CRIME_Freecam") end)
+    PopState()
+    if fcLook then fcLook.Visible = false end
+    if fcPad then fcPad.Visible = false end
+    if fcVertical then fcVertical.Visible = false end
+    if fcExit then fcExit.Visible = false end
+    pcall(function() if PowerGui then PowerGui.Enabled = false end end)
+    fcRunning = false
+end
+
+local function syncFreecam()
+    if State.PowerFreecam then
+        if not fcRunning then
+            if not StartFreecam() then
+                pcall(function() SetControl("PowerFreecam", false) end)
+            end
+        end
+    elseif fcRunning then
+        StopFreecam()
+    end
+end
+
+local wallBusy = false
+local wallNext = 0
+
+local function flatCFrame(pos, normal)
+    if CFrame.lookAt then
+        local ok, cf = pcall(function() return CFrame.lookAt(pos, pos - normal) end)
+        if ok and cf then
+            if CFrame.Angles then
+                local ok2, rotated = pcall(function() return cf * CFrame.Angles(-math.rad(90), 0, 0) end)
+                if ok2 and rotated then return rotated end
+            end
+            return cf
+        end
+    end
+    return CFrame.new(pos)
+end
+
+local function wallGlitch()
+    if wallBusy or IsClosing then return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hrp and hum) or hum.Health <= 0 then return end
+    if hrp.Anchored then return end
+    local cam = workspace.CurrentCamera
+    local dir = cam and cam.CFrame.LookVector or hrp.CFrame.LookVector
+    if not dir then return end
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 1e-3 then
+        dir = hrp.CFrame.LookVector
+        dir = Vector3.new(dir.X, 0, dir.Z)
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+    local ok, res = pcall(function() return workspace:Raycast(hrp.Position, dir.Unit * 256, params) end)
+    if not ok or not res or not res.Instance or not res.Instance.CanCollide then return end
+    local normal = res.Normal
+    if not normal or math.abs(normal.Y) > 0.55 then return end
+    normal = Vector3.new(normal.X, 0, normal.Z).Unit
+    local dotOk, dot = pcall(function() return normal:Dot(dir.Unit) end)
+    if not dotOk or dot > -0.3 then return end
+    wallBusy = true
+    local wasAutoRotate = hum.AutoRotate
+    pcall(function() hum.AutoRotate = false end)
+    local hit = res.Position
+    local target = hit - normal * 1.5
+    pcall(function() hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+    pcall(function() hrp.CFrame = flatCFrame(target, normal) end)
+    task.wait(0.04)
+    pcall(function() hrp.AssemblyLinearVelocity = -normal * 49 end)
+    task.wait(0.12)
+    pcall(function() hum.AutoRotate = wasAutoRotate end)
+    wallBusy = false
+end
+
+Power.WallTrigger = function()
+    task.spawn(function()
+        local ok, err = pcall(wallGlitch)
+        if not ok then wallBusy = false; warn("[犯罪模拟器] 穿墙失败: " .. tostring(err)) end
+    end)
+end
+
+local Fall = {
+    char = nil, hum = nil, hrp = nil, params = nil,
+    peakY = -math.huge, armed = false, graceEnd = 0,
+}
+
+local function fallReset()
+    Fall.peakY, Fall.armed, Fall.graceEnd = -math.huge, false, 0
+end
+
+local function fallBind(char)
+    Fall.char, Fall.hum, Fall.hrp = char, nil, nil
+    Fall.params = RaycastParams.new()
+    Fall.params.FilterType = Enum.RaycastFilterType.Exclude
+    Fall.params.FilterDescendantsInstances = { char }
+    fallReset()
+    pcall(function() Fall.hum = char:WaitForChild("Humanoid", 10) end)
+    pcall(function() Fall.hrp = char:WaitForChild("HumanoidRootPart", 10) end)
+end
+
+local function fallStep()
+    if IsClosing or not State.PowerFall then return end
+    if not (Fall.hrp and Fall.hrp.Parent and Fall.params) then return end
+    local hum, hrp = Fall.hum, Fall.hrp
+    if not hum or not hrp.Parent then return end
+    local okH, health = pcall(function() return hum.Health end)
+    if okH and health <= 0 then return end
+    local y = hrp.Position.Y
+    local state = nil
+    if hum.GetState then
+        local ok, s = pcall(function() return hum:GetState() end)
+        if ok then state = s end
+    end
+    local okR, hit = pcall(function()
+        return workspace:Raycast(hrp.Position, Vector3.new(0, -13.5, 0), Fall.params)
+    end)
+    local onFloor = okR and hit ~= nil
+    local now = os.clock()
+    if not onFloor then
+        if y > Fall.peakY then Fall.peakY = y end
+        Fall.armed = true
+    end
+    if Fall.armed then
+        if onFloor and Fall.graceEnd == 0 then Fall.graceEnd = now + 1 end
+        if Fall.graceEnd ~= 0 and now >= Fall.graceEnd then
+            Fall.armed = false
+            Fall.graceEnd = 0
+            Fall.peakY = -math.huge
+            if hum.ChangeState then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end) end
+            return
+        end
+        if state ~= Enum.HumanoidStateType.Swimming and hum.ChangeState then
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Swimming) end)
+        end
+        if onFloor then
+            local okV, v = pcall(function() return hrp.AssemblyLinearVelocity end)
+            if okV and v then
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.new(v.X, math.min(v.Y, 0), v.Z) end)
+            end
+        end
+    elseif onFloor then
+        Fall.peakY = y
+    end
+end
+
+local fallSignal = nil
+pcall(function() fallSignal = RunService.PreSimulation end)
+if not fallSignal then pcall(function() fallSignal = RunService.Heartbeat end) end
+if fallSignal then Track(fallSignal:Connect(fallStep)) end
+Track(LocalPlayer.CharacterAdded:Connect(function(char)
+    fallBind(char)
+end))
+if LocalPlayer.Character then fallBind(LocalPlayer.Character) end
+
+local zipPrompts = setmetatable({}, { __mode = "k" })
+local zipScanned = false
+
+local function trackZipPrompt(obj)
+    if obj:IsA("ProximityPrompt") and obj.Name == "ZipTiePrompt" then
+        zipPrompts[obj] = 0
+    end
+end
+
+pcall(function()
+    Track(workspace.DescendantAdded:Connect(function(obj)
+        if IsClosing or not State.PowerAutoZip then return end
+        trackZipPrompt(obj)
+    end))
+end)
+
+Track(RunService.Heartbeat:Connect(function()
+    if IsClosing or not State.PowerAutoZip then return end
+    if not zipScanned then
+        zipScanned = true
+        pcall(function()
+            for _, obj in ipairs(workspace:GetDescendants()) do trackZipPrompt(obj) end
+        end)
+    end
+    local now = os.clock()
+    for prompt in pairs(zipPrompts) do
+        if not prompt.Parent then
+            zipPrompts[prompt] = nil
+        elseif prompt.Enabled then
+            local last = zipPrompts[prompt] or 0
+            if now - last >= 0.2 then
+                zipPrompts[prompt] = now
+                pcall(function()
+                    prompt.MaxActivationDistance = 24
+                    prompt.RequiresLineOfSight = false
+                    prompt.HoldDuration = 0
+                    prompt.Exclusivity = Enum.ProximityPromptExclusivity.AlwaysShow
+                end)
+                pcall(function() prompt:InputHoldBegin() end)
+                task.defer(function()
+                    if prompt.Parent then pcall(function() prompt:InputHoldEnd() end) end
+                end)
+            end
+        end
+    end
+end))
+
+Track(RunService.RenderStepped:Connect(function()
+    if IsClosing then return end
+    syncFreeMouse()
+    syncFreecam()
+    if State.PowerWall then
+        local now = os.clock()
+        if now >= wallNext then
+            wallNext = now + 0.35
+            if not wallBusy then Power.WallTrigger() end
+        end
+    end
+end))
+
+function Power:SelfCheck()
+    local lines = {
+        "Drawing: " .. (HasDrawing and "支持" or "不支持（NPC / 玩家改用实例绘制）"),
+        "hookmetamethod: " .. (type(hookmetamethod) == "function" and "支持" or "不支持"),
+        "hookfunction: " .. (type(hookfunction) == "function" and "支持" or "不支持"),
+        "ContextActionService: " .. (ContextActionService and "支持" or "不支持"),
+        "PreSimulation: " .. (RunService.PreSimulation and "支持" or "不支持（已回退 Heartbeat）"),
+        "自由鼠标: " .. (freeMouseBound and "运行中" or "关闭"),
+        "自由视角: " .. (fcRunning and "运行中" or "关闭"),
+        "穿墙: " .. (State.PowerWall and "已开启" or "关闭"),
+        "摔落保护: " .. (State.PowerFall and "已开启" or "关闭"),
+        "自动扎带: " .. (State.PowerAutoZip and "已开启" or "关闭") .. "（已记录提示 " .. tostring((function()
+            local n = 0
+            for _ in pairs(zipPrompts) do n = n + 1 end
+            return n
+        end)()) .. " 个）",
+        "传送队列 queue_on_teleport: " .. (type(queue_on_teleport) == "function" and "支持" or "不支持"),
+    }
+    return table.concat(lines, "\n")
+end
+
+function Power:Release()
+    State.PowerFreeMouse = false
+    syncFreeMouse()
+    State.PowerFreecam = false
+    syncFreecam()
+    State.PowerFly = false
+    State.PowerWall = false
+    State.PowerFall = false
+    State.PowerAutoZip = false
+    wallBusy = false
+    if PowerGui then
+        pcall(function() PowerGui:Destroy() end)
+        PowerGui = nil
+    end
+    fcLook, fcPad, fcVertical, fcExit = nil, nil, nil, nil
+end
+end
+CRIME_RunPowerModule()
 
 Track(UserInputService.InputBegan:Connect(function(input, gpe)
     if IsClosing then return end
