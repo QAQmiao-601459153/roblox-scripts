@@ -23,7 +23,7 @@ local State = {
     LootSpecialGoldenSleighBell = true, LootSpecialNorthPoleCompass = true,
     LootESPMaxDist = 500, LootESPLimit = 60,
     LootNameFilter = "",
-    ShowFOV = false, AimStickyLock = false,
+    ShowFOV = false, AimStickyLock = false, AimWall = true,
     AimEnabled = false, PlayerAimEnabled = true, NPCAimEnabled = true,
     NPCESPEnabled = true, NPCESPLimit = 60, NPCESPMaxDist = 200, NPCNameFilter = "",
     NPCAimFOV = 200, NPCAimMaxDist = 200, NpcAimMobileActive = false,
@@ -408,7 +408,7 @@ local function CleanupAndClose()
     if IsClosing then return end
     IsClosing = true
 
-    for _, key in ipairs({ "ESPEnabled", "NPCESPEnabled", "NPCAimEnabled", "PlayerAimEnabled", "AimEnabled", "LootESPEnabled", "MeleeAuraEnabled", "AutoBlackCard", "ShowFOV", "AimStickyLock", "SilentAimEnabled", "SilentAimNoSpread", "PowerFreeMouse", "PowerFly", "PowerFreecam", "PowerWall", "PowerFall", "PowerAutoZip" }) do
+    for _, key in ipairs({ "ESPEnabled", "NPCESPEnabled", "NPCAimEnabled", "PlayerAimEnabled", "AimEnabled", "LootESPEnabled", "MeleeAuraEnabled", "AutoBlackCard", "ShowFOV", "AimStickyLock", "AimWall", "SilentAimEnabled", "SilentAimNoSpread", "PowerFreeMouse", "PowerFly", "PowerFreecam", "PowerWall", "PowerFall", "PowerAutoZip" }) do
         SetControl(key, false)
     end
 
@@ -1189,6 +1189,7 @@ end)
 CreateToggle(AimPage, "自瞄玩家", "PlayerAimEnabled", State.PlayerAimEnabled, function(v) State.PlayerAimEnabled = v end)
 CreateToggle(AimPage, "自瞄 NPC", "NPCAimEnabled", State.NPCAimEnabled, function(v) State.NPCAimEnabled = v end)
 CreateToggle(AimPage, "显示 FOV 圈", "ShowFOV", State.ShowFOV, function(v) State.ShowFOV = v end)
+CreateToggle(AimPage, "自瞄穿墙检测 (只锁看得见的)", "AimWall", State.AimWall, function(v) State.AimWall = v end)
 CreateToggle(AimPage, "自瞄锁 (锁定目标后不再换人)", "AimStickyLock", State.AimStickyLock, function(v) State.AimStickyLock = v end)
 CreateSlider(AimPage, "自瞄范围 (同时是 FOV 圈大小)", "NPCAimFOV", 20, 800, State.NPCAimFOV, function(v) State.NPCAimFOV = v end)
 CreateSlider(AimPage, "自瞄最远距离 (studs)", "NPCAimMaxDist", 50, 1000, State.NPCAimMaxDist, function(v) State.NPCAimMaxDist = v end)
@@ -2351,10 +2352,29 @@ Track(RunService.RenderStepped:Connect(function()
     end
 end))
 
+local AIM_LOS = RaycastParams.new()
+AIM_LOS.FilterType = Enum.RaycastFilterType.Exclude
+
+local function aimVisible(origin, part, model)
+    if not State.AimWall then return true end
+    if not (origin and part and part.Parent and model) then return true end
+    local dir = part.Position - origin
+    if dir.Magnitude < 0.1 then return true end
+    local exclude = {}
+    local ch = LocalPlayer.Character
+    if ch then exclude[#exclude + 1] = ch end
+    exclude[#exclude + 1] = model
+    AIM_LOS.FilterDescendantsInstances = exclude
+    local ok, hit = pcall(function() return workspace:Raycast(origin, dir, AIM_LOS) end)
+    if not ok or not hit then return true end
+    return hit.Instance == model or hit.Instance:IsDescendantOf(model)
+end
+
 local function GetClosestAimTarget()
     local cam = workspace.CurrentCamera
     if not cam then return nil, math.huge end
     local center = cam.ViewportSize / 2
+    local aimOrigin = cam.CFrame.Position
     local myChar = LocalPlayer.Character
     local myPart = myChar and myChar:FindFirstChild("HumanoidRootPart")
     local myPos = myPart and myPart.Position or cam.CFrame.Position
@@ -2370,7 +2390,7 @@ local function GetClosestAimTarget()
             local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
             if onScreen then
                 local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-                if d < bestDist then
+                if d < bestDist and aimVisible(aimOrigin, part, model) then
                     bestDist = d
                     best = part
                 end
@@ -2390,7 +2410,7 @@ local function GetClosestAimTarget()
                         local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
                         if onScreen then
                             local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-                            if d < bestDist then
+                            if d < bestDist and aimVisible(aimOrigin, part, char) then
                                 bestDist = d
                                 best = part
                             end
@@ -2426,6 +2446,7 @@ local function IsAimLockValid(part)
     end
     if hum and hum.Health <= 0 then return false end
     local cam = workspace.CurrentCamera
+    if cam and not aimVisible(cam.CFrame.Position, part, model) then return false end
     local myChar = LocalPlayer.Character
     local myPart = myChar and myChar:FindFirstChild("HumanoidRootPart")
     local myPos = myPart and myPart.Position or (cam and cam.CFrame.Position)
