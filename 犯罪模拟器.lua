@@ -1,3 +1,4 @@
+--修改本文件时请一并修改犯罪模拟器主程序说明，请不要在本文件里添加注释，而是在说明文件里添加
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
@@ -3753,11 +3754,8 @@ CRIME_SilentState = CRIME_SilentState or {
 local SS = CRIME_SilentState
 
 local function isVector3(v)
-    if type(v) ~= "table" then return false end
-    if type(typeof) == "function" then
-        return typeof(v) == "Vector3"
-    end
-    return v.X ~= nil and v.Y ~= nil and v.Z ~= nil
+    if type(typeof) == "function" and typeof(v) == "Vector3" then return true end
+    return type(v) == "table" and v.X ~= nil and v.Y ~= nil and v.Z ~= nil
 end
 
 local function findGunFire()
