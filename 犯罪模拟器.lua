@@ -412,10 +412,10 @@ local function CleanupAndClose()
         SetControl(key, false)
     end
 
-    if ClearAllESP then ClearAllESP() end
-    if ClearAllNPCESP then ClearAllNPCESP() end
-    if ClearAllLootESP then ClearAllLootESP() end
-    if ClearAllMeleeDraw then ClearAllMeleeDraw() end
+    if ClearAllESP then pcall(ClearAllESP) end
+    if ClearAllNPCESP then pcall(ClearAllNPCESP) end
+    if ClearAllLootESP then pcall(ClearAllLootESP) end
+    if ClearAllMeleeDraw then pcall(ClearAllMeleeDraw) end
     if CRIME_NPC_Cleanup then pcall(CRIME_NPC_Cleanup) end
     if CRIME_SilentAim and CRIME_SilentAim.Release then pcall(function() CRIME_SilentAim:Release() end) end
     if CRIME_Power and CRIME_Power.Release then pcall(function() CRIME_Power:Release() end) end
@@ -433,8 +433,8 @@ local function CleanupAndClose()
     table.clear(Threads)
 
     ResetState()
-    pcall(function() ESPFolder:Destroy() end)
-    ScreenGui:Destroy()
+    pcall(function() if ESPFolder then ESPFolder:Destroy() end end)
+    pcall(function() ScreenGui:Destroy() end)
     print("[犯罪模拟器] 已卸载：连接 / 线程 / Drawing 已全部清理")
 end
 CloseBtn.MouseButton1Click:Connect(CleanupAndClose)
@@ -557,6 +557,7 @@ local function MakeMobileAimButton(label, yPos, stateKey)
     end
 
     local function BeginPress(input)
+        if IsClosing then return end
         if input.UserInputType ~= Enum.UserInputType.MouseButton1
             and input.UserInputType ~= Enum.UserInputType.Touch then return end
         pressToken = pressToken + 1
@@ -569,6 +570,7 @@ local function MakeMobileAimButton(label, yPos, stateKey)
         dragArmed = false
         dragging = false
         task.delay(LONG_PRESS_SECONDS, function()
+            if IsClosing then return end
             if pressToken ~= token or not pressInfo then return end
             if os.clock() - pressInfo.clock < LONG_PRESS_SECONDS * 0.7 then return end
             dragArmed = true
@@ -580,7 +582,7 @@ local function MakeMobileAimButton(label, yPos, stateKey)
     end
 
     local function MovePress(input)
-        if not pressInfo then return end
+        if IsClosing or not pressInfo then return end
         if input.UserInputType ~= Enum.UserInputType.MouseMovement
             and input.UserInputType ~= Enum.UserInputType.Touch then return end
         local dx = input.Position.X - pressInfo.pos.X
@@ -595,6 +597,7 @@ local function MakeMobileAimButton(label, yPos, stateKey)
     end
 
     local function EndPress(input)
+        if IsClosing then return end
         if input.UserInputType ~= Enum.UserInputType.MouseButton1
             and input.UserInputType ~= Enum.UserInputType.Touch then return end
         local wasDragging = dragging
@@ -638,6 +641,7 @@ TitleBar.InputBegan:Connect(function(input)
         dragging = true; dragStart = input.Position; startPos = MainFrame.Position
         if dragConn then dragConn:Disconnect(); dragConn = nil end
         dragConn = input.Changed:Connect(function()
+            if IsClosing then return end
             if input.UserInputState == Enum.UserInputState.End then
                 dragging = false
                 if dragConn then dragConn:Disconnect(); dragConn = nil end
@@ -647,6 +651,7 @@ TitleBar.InputBegan:Connect(function(input)
     end
 end)
 TitleBar.InputChanged:Connect(function(input)
+    if IsClosing then return end
     if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
         if dragging then
             local delta = input.Position - dragStart
@@ -764,6 +769,7 @@ local function CreateSlider(parent, text, key, min, max, default, callback)
         if IsClosing then return end
         local draggingSlider = true
         local function updateSlider(input)
+            if IsClosing then return end
             local percent = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
             setValue(min + (max - min) * percent, true)
         end
@@ -3993,6 +3999,8 @@ end
 
 local freeMouseBound = false
 local savedCameraMode = nil
+local savedMouseBehavior = nil
+local savedMouseIcon = nil
 
 local function forceMouse()
     pcall(function()
@@ -4008,6 +4016,10 @@ local function syncFreeMouse()
     if State.PowerFreeMouse then
         if not freeMouseBound then
             savedCameraMode = LocalPlayer.CameraMode
+            pcall(function()
+                savedMouseBehavior = UserInputService.MouseBehavior
+                savedMouseIcon = UserInputService.MouseIconEnabled
+            end)
             freeMouseBound = true
             RunService:BindToRenderStep("CRIME_FreeMouse", Enum.RenderPriority.Last.Value, forceMouse)
             forceMouse()
@@ -4016,6 +4028,9 @@ local function syncFreeMouse()
         freeMouseBound = false
         pcall(function() RunService:UnbindFromRenderStep("CRIME_FreeMouse") end)
         pcall(function() LocalPlayer.CameraMode = savedCameraMode or Enum.CameraMode.Classic end)
+        pcall(function() UserInputService.MouseBehavior = savedMouseBehavior or Enum.MouseBehavior.LockCenter end)
+        pcall(function() UserInputService.MouseIconEnabled = savedMouseIcon == true end)
+        savedCameraMode, savedMouseBehavior, savedMouseIcon = nil, nil, nil
     end
 end
 
@@ -4155,9 +4170,9 @@ local function BuildFreecamUi()
             mouseDelta = mouseDelta + Vector2.new(-delta.Y, -delta.X)
         end
     end) end)
-    pcall(function() UserInputService.InputEnded:Connect(function(input)
+    pcall(function() Track(UserInputService.InputEnded:Connect(function(input)
         if input == lookTouch then lookTouch = nil end
-    end) end)
+    end)) end)
     pcall(function() fcExit.MouseButton1Click:Connect(function()
         SetControl("PowerFreecam", false)
     end) end)
@@ -4331,10 +4346,9 @@ local function StartFreecam()
 end
 
 local function StopFreecam()
-    if not fcRunning then return end
     UnbindFreecamKeys()
     pcall(function() RunService:UnbindFromRenderStep("CRIME_Freecam") end)
-    PopState()
+    if fcRunning or fcSaved then PopState() end
     if fcLook then fcLook.Visible = false end
     if fcPad then fcPad.Visible = false end
     if fcVertical then fcVertical.Visible = false end
@@ -4399,14 +4413,30 @@ local function wallGlitch()
     if not dotOk or dot > -0.3 then return end
     wallBusy = true
     local wasAutoRotate = hum.AutoRotate
+    local oldCF = hrp.CFrame
     pcall(function() hum.AutoRotate = false end)
     local hit = res.Position
     local target = hit - normal * 1.5
     pcall(function() hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
     pcall(function() hrp.CFrame = flatCFrame(target, normal) end)
     task.wait(0.04)
+    if IsClosing then
+        pcall(function()
+            hrp.CFrame = oldCF
+            hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+        end)
+        pcall(function() hum.AutoRotate = wasAutoRotate end)
+        wallBusy = false
+        return
+    end
     pcall(function() hrp.AssemblyLinearVelocity = -normal * 49 end)
     task.wait(0.12)
+    if IsClosing then
+        pcall(function()
+            hrp.CFrame = oldCF
+            hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+        end)
+    end
     pcall(function() hum.AutoRotate = wasAutoRotate end)
     wallBusy = false
 end
@@ -4428,17 +4458,31 @@ local function fallReset()
 end
 
 local function fallBind(char)
+    if IsClosing then return end
     Fall.char, Fall.hum, Fall.hrp = char, nil, nil
     Fall.params = RaycastParams.new()
     Fall.params.FilterType = Enum.RaycastFilterType.Exclude
     Fall.params.FilterDescendantsInstances = { char }
     fallReset()
     pcall(function() Fall.hum = char:WaitForChild("Humanoid", 10) end)
+    if IsClosing then Fall.char, Fall.hum, Fall.hrp, Fall.params = nil, nil, nil, nil; return end
     pcall(function() Fall.hrp = char:WaitForChild("HumanoidRootPart", 10) end)
+    if IsClosing then Fall.char, Fall.hum, Fall.hrp, Fall.params = nil, nil, nil, nil end
 end
 
 local function fallStep()
-    if IsClosing or not State.PowerFall then return end
+    if IsClosing then return end
+    if not State.PowerFall then
+        if Fall.armed then
+            Fall.armed = false
+            Fall.graceEnd = 0
+            Fall.peakY = -math.huge
+            if Fall.hum then
+                pcall(function() Fall.hum:ChangeState(Enum.HumanoidStateType.Running) end)
+            end
+        end
+        return
+    end
     if not (Fall.hrp and Fall.hrp.Parent and Fall.params) then return end
     local hum, hrp = Fall.hum, Fall.hrp
     if not hum or not hrp.Parent then return end
@@ -4496,8 +4540,31 @@ local zipScanned = false
 
 local function trackZipPrompt(obj)
     if obj:IsA("ProximityPrompt") and obj.Name == "ZipTiePrompt" then
-        zipPrompts[obj] = 0
+        if zipPrompts[obj] == nil then
+            zipPrompts[obj] = {
+                max = obj.MaxActivationDistance,
+                los = obj.RequiresLineOfSight,
+                hold = obj.HoldDuration,
+                excl = obj.Exclusivity,
+                last = 0,
+            }
+        end
     end
+end
+
+local function restoreZipPrompts()
+    for prompt, rec in pairs(zipPrompts) do
+        if prompt.Parent then
+            pcall(function()
+                prompt.MaxActivationDistance = rec.max
+                prompt.RequiresLineOfSight = rec.los
+                prompt.HoldDuration = rec.hold
+                prompt.Exclusivity = rec.excl
+            end)
+        end
+        zipPrompts[prompt] = nil
+    end
+    zipScanned = false
 end
 
 pcall(function()
@@ -4508,7 +4575,10 @@ pcall(function()
 end)
 
 Track(RunService.Heartbeat:Connect(function()
-    if IsClosing or not State.PowerAutoZip then return end
+    if IsClosing or not State.PowerAutoZip then
+        if zipScanned or next(zipPrompts) ~= nil then restoreZipPrompts() end
+        return
+    end
     if not zipScanned then
         zipScanned = true
         pcall(function()
@@ -4516,13 +4586,12 @@ Track(RunService.Heartbeat:Connect(function()
         end)
     end
     local now = os.clock()
-    for prompt in pairs(zipPrompts) do
+    for prompt, rec in pairs(zipPrompts) do
         if not prompt.Parent then
             zipPrompts[prompt] = nil
         elseif prompt.Enabled then
-            local last = zipPrompts[prompt] or 0
-            if now - last >= 0.2 then
-                zipPrompts[prompt] = now
+            if now - (rec.last or 0) >= 0.2 then
+                rec.last = now
                 pcall(function()
                     prompt.MaxActivationDistance = 24
                     prompt.RequiresLineOfSight = false
@@ -4573,14 +4642,20 @@ function Power:SelfCheck()
 end
 
 function Power:Release()
+    State.PowerFreecam = false
+    StopFreecam()
     State.PowerFreeMouse = false
     syncFreeMouse()
-    State.PowerFreecam = false
-    syncFreecam()
     State.PowerFly = false
     State.PowerWall = false
     State.PowerFall = false
+    if Fall.hum and Fall.armed then
+        pcall(function() Fall.hum:ChangeState(Enum.HumanoidStateType.Running) end)
+    end
+    Fall.armed, Fall.graceEnd, Fall.peakY = false, 0, -math.huge
+    Fall.char, Fall.hum, Fall.hrp, Fall.params = nil, nil, nil, nil
     State.PowerAutoZip = false
+    restoreZipPrompts()
     wallBusy = false
     if PowerGui then
         pcall(function() PowerGui:Destroy() end)
