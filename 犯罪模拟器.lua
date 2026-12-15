@@ -8,7 +8,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local SCRIPT_VERSION = "2026-12-12 r10 · 犯罪模拟器"
+local SCRIPT_VERSION = "2026-12-16 r11 · 犯罪模拟器"
 
 local State = {
     ESPEnabled = false, ESPPlayers = true, ESPBox = true, ESPName = true, ESPDistance = true, ESPHealth = false,
@@ -117,6 +117,27 @@ pcall(function()
 end)
 if not HasDrawing then
     print("[犯罪模拟器] 当前执行器不支持 Drawing，绘制/ESP/FOV 圈已禁用，其余功能正常")
+end
+
+local function ProjectBox(cam, cf, size)
+    local minX, minY = math.huge, math.huge
+    local maxX, maxY = -math.huge, -math.huge
+    local half = size * 0.5
+    for sx = -1, 1, 2 do
+        for sy = -1, 1, 2 do
+            for sz = -1, 1, 2 do
+                local p = cam:WorldToViewportPoint(cf * Vector3.new(sx * half.X, sy * half.Y, sz * half.Z))
+                if p.Z <= 0 then return nil end
+                minX = math.min(minX, p.X)
+                minY = math.min(minY, p.Y)
+                maxX = math.max(maxX, p.X)
+                maxY = math.max(maxY, p.Y)
+            end
+        end
+    end
+    local vp = cam.ViewportSize
+    if maxX < 0 or maxY < 0 or minX > vp.X or minY > vp.Y then return nil end
+    return minX, minY, maxX, maxY
 end
 
 pcall(function()
@@ -1663,25 +1684,9 @@ Track(RunService.RenderStepped:Connect(function()
                 if not esp.Box then return end
 
                 local cf, sz = char:GetBoundingBox()
-                local corners = {
-                    cf * CFrame.new(-sz.X/2, -sz.Y/2, -sz.Z/2), cf * CFrame.new( sz.X/2, -sz.Y/2, -sz.Z/2),
-                    cf * CFrame.new( sz.X/2,  sz.Y/2, -sz.Z/2), cf * CFrame.new(-sz.X/2,  sz.Y/2, -sz.Z/2),
-                    cf * CFrame.new(-sz.X/2, -sz.Y/2,  sz.Z/2), cf * CFrame.new( sz.X/2, -sz.Y/2,  sz.Z/2),
-                    cf * CFrame.new( sz.X/2,  sz.Y/2,  sz.Z/2), cf * CFrame.new(-sz.X/2,  sz.Y/2,  sz.Z/2)
-                }
+                local minX, minY, maxX, maxY = ProjectBox(cam, cf, sz)
 
-                local minX, minY, maxX, maxY, onScreen = math.huge, math.huge, -math.huge, -math.huge, false
-
-                for _, corner in ipairs(corners) do
-                    local pos, onScr = cam:WorldToViewportPoint(corner.Position)
-                    if onScr then
-                        onScreen = true
-                        minX = math.min(minX, pos.X); minY = math.min(minY, pos.Y)
-                        maxX = math.max(maxX, pos.X); maxY = math.max(maxY, pos.Y)
-                    end
-                end
-
-                if onScreen then
+                if minX then
                     esp.Box.Color = rowColor; esp.Box.Size = Vector2.new(maxX - minX, maxY - minY); esp.Box.Position = Vector2.new(minX, minY); esp.Box.Visible = State.ESPBox
                     local nameText = player.Name .. (drawTeammate and " [队友]" or "")
                     esp.Name.Text = nameText
@@ -2157,6 +2162,12 @@ local function NPCPrune()
             RemoveNPCESP(model)
         end
     end
+    local now = os.clock()
+    for model, esp in pairs(NPCESPObjects) do
+        if esp.LastVisible and now - esp.LastVisible > 15 then
+            RemoveNPCESP(model)
+        end
+    end
 end
 
 TrackThread(task.spawn(function()
@@ -2222,132 +2233,124 @@ Track(RunService.RenderStepped:Connect(function()
     end
     local cam = workspace.CurrentCamera
     if not cam then return end
-    local limit = State.NPCESPLimit or 60
-    local maxDist = State.NPCESPMaxDist or 200
+    local limit = math.max(0, math.floor(tonumber(State.NPCESPLimit) or 60))
+    local maxDist = tonumber(State.NPCESPMaxDist) or 200
     local hlLimit = tonumber(CRIME_NPC_HL_LIMIT) or 24
-    local tracked, hlOn = 0, 0
-    for m in pairs(NPCESPObjects) do
-        if NPCMatchesFilter(m) then
-            tracked = tracked + 1
-            local esp = NPCESPObjects[m]
-            if esp and esp.Highlight and esp.Highlight.Enabled then hlOn = hlOn + 1 end
+    local candidates = {}
+
+    for model in pairs(NPCCache) do
+        if NPCMatchesFilter(model) and NPCCategoryEnabled(model) then
+            local hum = GetHumanoid(model)
+            local part = GetNPCPart(model)
+            if hum and hum.Health > 0 and part and model:IsDescendantOf(workspace)
+                and not (State.NPCESPSkipDowned and NPCDowned(model)) then
+                local dist = (part.Position - cam.CFrame.Position).Magnitude
+                if dist <= maxDist then
+                    local pos = cam:WorldToViewportPoint(part.Position)
+                    if pos.Z > 0 then
+                        candidates[#candidates + 1] = {
+                            Model = model, Humanoid = hum, Part = part, Distance = dist
+                        }
+                    end
+                end
+            end
         end
     end
 
-    for model in pairs(NPCCache) do
-        local nameOk = NPCMatchesFilter(model)
-        local categoryOk = NPCCategoryEnabled(model)
-        local esp = NPCESPObjects[model]
-        if not esp and nameOk and categoryOk and tracked < limit then
-            esp = CreateNPCESP(model)
-            if esp then
-                tracked = tracked + 1
-                if esp.Highlight and esp.Highlight.Enabled then hlOn = hlOn + 1 end
-            end
+    table.sort(candidates, function(a, b)
+        return a.Distance < b.Distance
+    end)
+
+    local active = {}
+    local shown = 0
+    local hlOn = 0
+
+    for _, c in ipairs(candidates) do
+        if shown >= limit then break end
+        local okBox, cf, sz = pcall(c.Model.GetBoundingBox, c.Model)
+        local minX, minY, maxX, maxY
+        if okBox and cf and sz then
+            minX, minY, maxX, maxY = ProjectBox(cam, cf, sz)
         end
-        if esp then
-            local hum = model.Parent and GetHumanoid(model)
-            local part = model.Parent and GetNPCPart(model)
-            local downed = State.NPCESPSkipDowned and NPCDowned(model)
-            local visible = nameOk and categoryOk and not downed
-                and model:IsDescendantOf(workspace) and IsNPCAlive(model) and part ~= nil
-            local dist = 0
-            if visible then
-                dist = (part.Position - cam.CFrame.Position).Magnitude
-                if dist > maxDist then visible = false end
+        if minX and NPCVisibleFromCamera(cam, c.Model, c.Part) then
+            local esp = NPCESPObjects[c.Model]
+            if not esp then
+                esp = CreateNPCESP(c.Model)
+                if not esp then break end
             end
-            if visible then
-                visible = NPCVisibleFromCamera(cam, model, part)
-            end
-            if not visible then
-                if esp.Highlight and esp.Highlight.Enabled then hlOn = math.max(hlOn - 1, 0) end
-                HideNPCESP(esp)
-            else
-                local color = NPCCategoryColor(model)
-                pcall(function()
-                    if esp.Highlight then
-                        if wantHL and (esp.Highlight.Enabled or hlOn < hlLimit) then
-                            if esp.Highlight.Adornee ~= model then esp.Highlight.Adornee = model end
-                            if not esp.Highlight.Enabled then
-                                esp.Highlight.Enabled = true
-                                hlOn = hlOn + 1
-                            end
-                            esp.Highlight.FillColor = color
-                            esp.Highlight.OutlineColor = color
-                        elseif esp.Highlight.Enabled then
-                            esp.Highlight.Enabled = false
-                            hlOn = math.max(hlOn - 1, 0)
-                        end
+            shown = shown + 1
+            active[c.Model] = true
+            esp.LastVisible = os.clock()
+            local model = c.Model
+            local hum = c.Humanoid
+            local part = c.Part
+            local dist = c.Distance
+            local color = NPCCategoryColor(model)
+            pcall(function()
+                if esp.Highlight then
+                    if wantHL and hlOn < hlLimit then
+                        if esp.Highlight.Adornee ~= model then esp.Highlight.Adornee = model end
+                        if not esp.Highlight.Enabled then esp.Highlight.Enabled = true end
+                        esp.Highlight.FillColor = color
+                        esp.Highlight.OutlineColor = color
+                        hlOn = hlOn + 1
+                    elseif esp.Highlight.Enabled then
+                        esp.Highlight.Enabled = false
                     end
+                end
 
-                    if esp.Tag then
-                        esp.Tag.Gui.Adornee = part
-                        esp.Tag.Gui.Enabled = true
-                        if esp.Tag.Name then
-                            esp.Tag.Name.Text = model.Name
-                            esp.Tag.Name.TextColor3 = color
-                            esp.Tag.Name.Visible = State.ESPName ~= false
-                        end
-                        if esp.Tag.Health then
-                            esp.Tag.Health.Text = hum and ("HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)) or ""
-                            esp.Tag.Health.TextColor3 = color
-                            esp.Tag.Health.Visible = State.ESPHealth == true and hum ~= nil
-                        end
-                        if esp.Tag.Distance then
-                            esp.Tag.Distance.Text = math.floor(dist) .. "m"
-                            esp.Tag.Distance.TextColor3 = color
-                            esp.Tag.Distance.Visible = State.ESPDistance ~= false
-                        end
+                if esp.Tag then
+                    esp.Tag.Gui.Adornee = part
+                    esp.Tag.Gui.Enabled = true
+                    if esp.Tag.Name then
+                        esp.Tag.Name.Text = model.Name
+                        esp.Tag.Name.TextColor3 = color
+                        esp.Tag.Name.Visible = State.ESPName ~= false
                     end
-
-                    NPCDrawRig(esp, cam, color)
-
-                    if not (draw and esp.Box) then return end
-
-                    local cf, sz = model:GetBoundingBox()
-                    local corners = {
-                        cf * CFrame.new(-sz.X/2, -sz.Y/2, -sz.Z/2), cf * CFrame.new( sz.X/2, -sz.Y/2, -sz.Z/2),
-                        cf * CFrame.new( sz.X/2,  sz.Y/2, -sz.Z/2), cf * CFrame.new(-sz.X/2,  sz.Y/2, -sz.Z/2),
-                        cf * CFrame.new(-sz.X/2, -sz.Y/2,  sz.Z/2), cf * CFrame.new( sz.X/2, -sz.Y/2,  sz.Z/2),
-                        cf * CFrame.new( sz.X/2,  sz.Y/2,  sz.Z/2), cf * CFrame.new(-sz.X/2,  sz.Y/2,  sz.Z/2)
-                    }
-                    local minX, minY, maxX, maxY, onScreen = math.huge, math.huge, -math.huge, -math.huge, false
-                    for _, corner in ipairs(corners) do
-                        local pos, onScr = cam:WorldToViewportPoint(corner.Position)
-                        if onScr then
-                            onScreen = true
-                            minX = math.min(minX, pos.X); minY = math.min(minY, pos.Y)
-                            maxX = math.max(maxX, pos.X); maxY = math.max(maxY, pos.Y)
-                        end
+                    if esp.Tag.Health then
+                        esp.Tag.Health.Text = "HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)
+                        esp.Tag.Health.TextColor3 = color
+                        esp.Tag.Health.Visible = State.ESPHealth == true
                     end
-
-                    if onScreen then
-                        esp.Box.Color = color; esp.Box.Size = Vector2.new(maxX - minX, maxY - minY)
-                        esp.Box.Position = Vector2.new(minX, minY); esp.Box.Visible = State.ESPBox
-                        esp.Name.Text = model.Name; esp.Name.Color = color
-                        esp.Name.Position = Vector2.new((minX + maxX)/2, minY - 18); esp.Name.Visible = State.ESPName
-                        if hum then
-                            esp.Health.Text = "HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)
-                            esp.Health.Color = color
-                            esp.Health.Position = Vector2.new((minX + maxX)/2, minY - 34)
-                            esp.Health.Visible = State.ESPHealth
-                        else
-                            esp.Health.Visible = false
-                        end
-                        esp.Distance.Text = math.floor(dist) .. "m"; esp.Distance.Color = color
-                        esp.Distance.Position = Vector2.new((minX + maxX)/2, maxY + 4); esp.Distance.Visible = State.ESPDistance
-                        if State.ESPTracer and esp.Tracer then
-                            esp.Tracer.From = Vector2.new(cam.ViewportSize.X / 2, 0); esp.Tracer.To = Vector2.new((minX + maxX)/2, minY); esp.Tracer.Color = color; esp.Tracer.Visible = true
-                        elseif esp.Tracer then
-                            esp.Tracer.Visible = false
-                        end
-                    else
-                        esp.Box.Visible = false; esp.Name.Visible = false
-                        esp.Health.Visible = false; esp.Distance.Visible = false
-                        if esp.Tracer then esp.Tracer.Visible = false end
+                    if esp.Tag.Distance then
+                        esp.Tag.Distance.Text = math.floor(dist) .. "m"
+                        esp.Tag.Distance.TextColor3 = color
+                        esp.Tag.Distance.Visible = State.ESPDistance ~= false
                     end
-                end)
-            end
+                end
+
+                NPCDrawRig(esp, cam, color)
+
+                if not (draw and esp.Box) then return end
+
+                if minX then
+                    esp.Box.Color = color; esp.Box.Size = Vector2.new(maxX - minX, maxY - minY)
+                    esp.Box.Position = Vector2.new(minX, minY); esp.Box.Visible = State.ESPBox
+                    esp.Name.Text = model.Name; esp.Name.Color = color
+                    esp.Name.Position = Vector2.new((minX + maxX)/2, minY - 18); esp.Name.Visible = State.ESPName
+                    esp.Health.Text = "HP: " .. math.floor(hum.Health) .. " / " .. math.floor(hum.MaxHealth)
+                    esp.Health.Color = color
+                    esp.Health.Position = Vector2.new((minX + maxX)/2, minY - 34)
+                    esp.Health.Visible = State.ESPHealth
+                    esp.Distance.Text = math.floor(dist) .. "m"; esp.Distance.Color = color
+                    esp.Distance.Position = Vector2.new((minX + maxX)/2, maxY + 4); esp.Distance.Visible = State.ESPDistance
+                    if State.ESPTracer and esp.Tracer then
+                        esp.Tracer.From = Vector2.new(cam.ViewportSize.X / 2, 0); esp.Tracer.To = Vector2.new((minX + maxX)/2, minY); esp.Tracer.Color = color; esp.Tracer.Visible = true
+                    elseif esp.Tracer then
+                        esp.Tracer.Visible = false
+                    end
+                else
+                    esp.Box.Visible = false; esp.Name.Visible = false
+                    esp.Health.Visible = false; esp.Distance.Visible = false
+                    if esp.Tracer then esp.Tracer.Visible = false end
+                end
+            end)
+        end
+    end
+
+    for model, esp in pairs(NPCESPObjects) do
+        if not active[model] then
+            HideNPCESP(esp)
         end
     end
 end))
@@ -2388,7 +2391,7 @@ local function GetClosestAimTarget()
         if part and part.Parent and (hum == nil or hum.Health > 0)
             and (part.Position - myPos).Magnitude <= maxDist then
             local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
-            if onScreen then
+            if onScreen and screenPos.Z > 0 then
                 local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
                 if d < bestDist and aimVisible(aimOrigin, part, model) then
                     bestDist = d
@@ -2408,7 +2411,7 @@ local function GetClosestAimTarget()
                     local part = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
                     if part and (part.Position - myPos).Magnitude <= maxDist then
                         local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
-                        if onScreen then
+                        if onScreen and screenPos.Z > 0 then
                             local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
                             if d < bestDist and aimVisible(aimOrigin, part, char) then
                                 bestDist = d
@@ -3070,44 +3073,14 @@ local function CreateLootESP(entity, info, wantHL)
     return esp
 end
 
-local LootCorner = {}
-
 local function DrawLootESP(esp, entity, info, cam, dist)
     local box = esp.Box
     if not box then return end
     local cf, sz = info.cf, info.sz
     if not cf or not sz then HideLootESP(esp); return end
 
-    local centerPos, centerOn = cam:WorldToViewportPoint(cf.Position)
-    if not centerOn then HideLootESP(esp); return end
-    local vp = cam.ViewportSize
-    if centerPos.X < -300 or centerPos.Y < -300 or centerPos.X > vp.X + 300 or centerPos.Y > vp.Y + 300 then
-        HideLootESP(esp)
-        return
-    end
-
-    local halfX, halfY, halfZ = sz.X * 0.5, sz.Y * 0.5, sz.Z * 0.5
-    LootCorner[1] = cf * CFrame.new(-halfX, -halfY, -halfZ)
-    LootCorner[2] = cf * CFrame.new(halfX, -halfY, -halfZ)
-    LootCorner[3] = cf * CFrame.new(halfX, halfY, -halfZ)
-    LootCorner[4] = cf * CFrame.new(-halfX, halfY, -halfZ)
-    LootCorner[5] = cf * CFrame.new(-halfX, -halfY, halfZ)
-    LootCorner[6] = cf * CFrame.new(halfX, -halfY, halfZ)
-    LootCorner[7] = cf * CFrame.new(halfX, halfY, halfZ)
-    LootCorner[8] = cf * CFrame.new(-halfX, halfY, halfZ)
-
-    local minX, minY, maxX, maxY, onScreen = math.huge, math.huge, -math.huge, -math.huge, false
-    for i = 1, 8 do
-        local pos, onScr = cam:WorldToViewportPoint(LootCorner[i].Position)
-        if onScr then
-            onScreen = true
-            if pos.X < minX then minX = pos.X end
-            if pos.Y < minY then minY = pos.Y end
-            if pos.X > maxX then maxX = pos.X end
-            if pos.Y > maxY then maxY = pos.Y end
-        end
-    end
-    if not onScreen then HideLootESP(esp); return end
+    local minX, minY, maxX, maxY = ProjectBox(cam, cf, sz)
+    if not minX then HideLootESP(esp); return end
 
     local centerX = (minX + maxX) * 0.5
     box.Size = Vector2.new(maxX - minX, maxY - minY)
@@ -3861,7 +3834,7 @@ local function pickSilentTarget()
         local dist = (part.Position - origin).Magnitude
         if dist > maxDist then return end
         local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
-        if not onScreen then return end
+        if not onScreen or screenPos.Z <= 0 then return end
         local score = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
         if score >= bestScore then return end
         if not silentVisible(origin, part, model) then return end
