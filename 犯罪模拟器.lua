@@ -1,4 +1,3 @@
---修改本文件时请一并修改犯罪模拟器主程序说明，请不要在本文件里添加注释，而是在说明文件里添加
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
@@ -20,7 +19,7 @@ local State = {
     LootESPValue = true, LootESPHighlight = false, LootValueFilterEnabled = false, LootValueFilterMin = 0,
     LootSpecialBlackCard = true, LootSpecialHeliKeys = true, LootSpecialNames = "",
     LootSpecialFrozenStar = true, LootSpecialWorkshopKey = true, LootSpecialSnowGlobe = true,
-    LootSpecialGoldenSleighBell = true, LootSpecialNorthPoleCompass = true,
+    LootSpecialGoldenSleighBell = true, LootSpecialNorthPoleCompass = true, LootSpecialCryptoMiner = true,
     LootESPMaxDist = 500, LootESPLimit = 60,
     LootNameFilter = "",
     ShowFOV = false, AimStickyLock = false, AimWall = true,
@@ -1159,6 +1158,7 @@ CreateToggle(LootPage, "特别绘制·工作坊钥匙", "LootSpecialWorkshopKey"
 CreateToggle(LootPage, "特别绘制·雪景球", "LootSpecialSnowGlobe", State.LootSpecialSnowGlobe, function(v) State.LootSpecialSnowGlobe = v end)
 CreateToggle(LootPage, "特别绘制·黄金雪橇铃铛", "LootSpecialGoldenSleighBell", State.LootSpecialGoldenSleighBell, function(v) State.LootSpecialGoldenSleighBell = v end)
 CreateToggle(LootPage, "特别绘制·北极指南针", "LootSpecialNorthPoleCompass", State.LootSpecialNorthPoleCompass, function(v) State.LootSpecialNorthPoleCompass = v end)
+CreateToggle(LootPage, "特别绘制·加密货币矿机", "LootSpecialCryptoMiner", State.LootSpecialCryptoMiner, function(v) State.LootSpecialCryptoMiner = v end)
 CreateInput(LootPage, "特别绘制·自定义名字…(逗号分隔, 留空=不加)", function(text)
     State.LootSpecialNames = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
 end)
@@ -2669,6 +2669,9 @@ local LOOT_SPECIAL_GROUPS = {
     } },
     { group = "compass", label = "北极指南针", stateKey = "LootSpecialNorthPoleCompass", words = {
         "north pole compass", "northpolecompass", "north_pole_compass", "北极指南针",
+    } },
+    { group = "cryptominer", label = "加密货币矿机", stateKey = "LootSpecialCryptoMiner", words = {
+        "crypto miner", "cryptominer", "crypto_miner", "crypto-miner", "加密货币矿机", "矿机",
     } },
 }
 
